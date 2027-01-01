@@ -1,0 +1,387 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// One long picture out of what an area showed while it was scrolled. Each new look at it is laid
+/// over the one before; how far it moved is told by its rows. The area is looked at in columns, so
+/// that a list or a menu beside the page, which stays where it is, doesn't get in the way.
+namespace bloodwidow
+
+priv const COLUMNS: u64 = 16
+
+/// A picture's rows, column by column: a number for exactly what is in one, and about how light it is.
+pub struct Stripes { h: u64 = 0, keys: Vec<u64> = [], light: Vec<u8> = [] }
+
+/// How far the picture moved up, and how many rows at the top and at the bottom stay in place.
+@derive(Copy, Eq, Show)
+pub struct Shift { by: u32 = 0, head: u32 = 0, tail: u32 = 0 }
+
+@overflow(wrap)
+priv fn stripes_of(p: Pic) -> Stripes {
+    let h = p.h.to_u64()
+    let w = p.w.to_u64()
+    let wide = w / COLUMNS
+    let r = Stripes { h, keys: std.Vec.filled(COLUMNS * h, 0u64), light: std.Vec.zeroed_u8(COLUMNS * h) }
+    if wide == 0 { return r }
+    for y in 0..h {
+        for c in 0..COLUMNS {
+            let key: u64 = 14695981039346656037
+            let sum: u64 = 0
+            let at = (y * w + c * wide) * 4
+            for _ in 0..wide {
+                let v = std.bytes.load_u32_le(p.px, at)
+                key = (key ^ v.to_u64()) * 1099511628211
+                sum += (v >> 8 & 255).to_u64()
+                at += 4
+            }
+            r.keys[c * h + y] = key ^ key >> 29
+            r.light[c * h + y] = (sum / wide).to_u8()
+        }
+    }
+    r
+}
+
+priv fn same_rows(a: Stripes, b: Stripes) -> bool { a.keys == b.keys }
+
+/// How far apart two shades are.
+priv fn shade_gap(a: u8, b: u8) -> u32 { if a > b { (a - b).to_u32() } else { (b - a).to_u32() } }
+
+/// How `b` has moved against `a`; `near` is about how far it should have. None when they have
+/// too little in common.
+priv fn shift_of(a: Stripes, b: Stripes, near: u32) -> Option<Shift> {
+    let h = a.h
+    if h != b.h || h < 16 { return .None }
+    let moves: [bool; 16] = [false; 16]
+    let any = false
+    for c in 0..COLUMNS {
+        for y in 0..h { if a.keys[c * h + y] != b.keys[c * h + y] { moves[c] = true } }
+        if moves[c] { any = true }
+    }
+    let same = if any { in_place(a, b, moves) } else { 100u64 }
+    if same >= 60 { return .Some(Shift {}) }
+    // What stays in place above and below.
+    let head: u64 = 0
+    while head < h && still_row(a, b, moves, head) { head += 1 }
+    let tail: u64 = 0
+    while tail < h - head && still_row(a, b, moves, h - 1 - tail) { tail += 1 }
+    let way: Option<u32> = best_shift(a, b, moves, head, tail, near, true)
+    // Something plays in there, or lights up under the mouse.
+    if way is .None { way = rare_shift(a, b, moves, head, h - tail) }
+    if way is .Some(0) { return .Some(Shift {}) }
+    // Everything around one place is as it was, and only that has changed.
+    if way is .None && (head + tail) * 10 >= h * 3 { return .Some(Shift {}) }
+    // Letters can come out a shade different after moving.
+    if way is .None { way = best_shift(a, b, moves, head, tail, near, false) }
+    if way is .Some(d) {
+        if d.to_u64() < h - head - tail { return .Some(Shift { by: d, head: head.to_u32(), tail: tail.to_u32() }) }
+    }
+    .None
+}
+
+priv fn still_row(a: Stripes, b: Stripes, moves: [bool; 16], y: u64) -> bool {
+    for c in 0..COLUMNS { if moves[c] && a.keys[c * a.h + y] != b.keys[c * a.h + y] { return false } }
+    true
+}
+
+/// How far rows went that are there exactly once before and after, like lines of text: those can't be
+/// taken for others, so it is enough when a few of them agree.
+priv fn rare_shift(a: Stripes, b: Stripes, moves: [bool; 16], from_row: u64, to_row: u64) -> Option<u32> {
+    let h = a.h
+    let votes: Vec<u32> = std.Vec.filled(h, 0u32)
+    for c in 0..COLUMNS {
+        if !moves[c] { continue }
+        let one = once(a, c)
+        let two = once(b, c)
+        let j: u64 = 0
+        for i in 0..one.len() {
+            while j < two.len() && two[j] >> 16 < one[i] >> 16 { j += 1 }
+            if j == two.len() { break }
+            if two[j] >> 16 != one[i] >> 16 { continue }
+            let from = one[i] & 65535
+            let to = two[j] & 65535
+            if to >= from_row && from >= to && from < to_row { votes[from - to] += 1 }
+        }
+    }
+    let top: u64 = 0
+    for d in 0..h { if votes[d] > votes[top] { top = d } }
+    for d in 0..h { if far_from(d.to_u32(), top.to_u32()) > 2 && votes[d] * 2 > votes[top] { return .None } }
+    if votes[top] >= 12 { .Some(top.to_u32()) } else { .None }
+}
+
+/// The rows of a column that are there only once, in the order of their keys, each with its place.
+priv fn once(s: Stripes, c: u64) -> Vec<u64> {
+    let all: Vec<u64> = std.Vec.filled(s.h, 0u64)
+    for y in 0..s.h { all[y] = s.keys[c * s.h + y] >> 16 << 16 | y }
+    all.sort()
+    let out: Vec<u64> = []
+    for i in 0..s.h {
+        let k = all[i] >> 16
+        if (i > 0 && all[i - 1] >> 16 == k) || (i + 1 < s.h && all[i + 1] >> 16 == k) { continue }
+        out.push(all[i])
+    }
+    out
+}
+
+priv fn best_shift(a: Stripes, b: Stripes, moves: [bool; 16], head: u64, tail: u64, near: u32, exact: bool) -> Option<u32> {
+    let h = a.h
+    // Only where a row differs from the one above it does it tell anything.
+    let tells: Vec<(u64, u64)> = []
+    for c in 0..COLUMNS {
+        if !moves[c] { continue }
+        for y in head + 1..h - tail {
+            let i = c * h + y
+            if if exact { b.keys[i] != b.keys[i - 1] } else { shade_gap(b.light[i], b.light[i - 1]) > 5 } { tells.push((c, y)) }
+        }
+    }
+    let n = tells.len()
+    if n < 6 { return .None }
+    // From all over the picture, so that a few are enough to see that a distance is wrong.
+    let stride = n * 5 / 8 + 1
+    while common(stride, n) != 1 { stride += 1 }
+    let body = h - head - tail
+    let best: Option<u32> = .None
+    let best_share: u64 = 0
+    for d in 1..body - std.num.min<u64>(body - 1, std.num.max<u64>(body / 10, 4)) {
+        let seen: u64 = 0
+        let hits: u64 = 0
+        let k: u64 = 0
+        for _ in 0..n {
+            k = (k + stride) % n
+            let t = tells[k]
+            if t.1 + d >= h - tail { continue }
+            let i = t.0 * h + t.1
+            seen += 1
+            if if exact { a.keys[i + d] == b.keys[i] } else { shade_gap(a.light[i + d], b.light[i]) <= 3 } { hits += 1 }
+            if seen == 40 && hits < 16 { break }
+        }
+        if seen < 6 || hits * 10 < seen * 7 { continue }
+        let share = hits * 100 / seen
+        // Stripes that repeat fit in many places: then the one nearest to where it should be.
+        let better = match best {
+            .None => true
+            .Some(o) => share > best_share + 4 || (share + 4 >= best_share && far_from(d.to_u32(), near) < far_from(o, near))
+        }
+        if better {
+            best = .Some(d.to_u32())
+            best_share = std.num.max<u64>(share, best_share)
+        }
+    }
+    best
+}
+
+/// How much in the columns with changes is as it was, in percent: much, where only a clip plays and the
+/// page hasn't moved.
+priv fn in_place(a: Stripes, b: Stripes, moves: [bool; 16]) -> u64 {
+    let n: u64 = 0
+    let same: u64 = 0
+    for c in 0..COLUMNS {
+        if !moves[c] { continue }
+        for y in 1..b.h {
+            let i = c * b.h + y
+            if b.keys[i] == b.keys[i - 1] { continue }
+            n += 1
+            if a.keys[i] == b.keys[i] { same += 1 }
+        }
+    }
+    if n == 0 { 0 } else { same * 100 / n }
+}
+
+priv fn far_from(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+
+priv fn common(a: u64, b: u64) -> u64 { if b == 0 { a } else { common(b, a % b) } }
+
+/// The long picture as it grows.
+pub struct Stitch {
+    out: Pic
+    /// The rows of the newest look.
+    rows: Stripes
+    h: u32
+}
+
+pub fn Stitch.new(move first: Pic) -> Stitch {
+    let rows = stripes_of(first)
+    let h = first.h
+    Stitch { out: move first, rows: move rows, h }
+}
+
+/// These rows are from further up than the newest look.
+pub fn Stitch.is_above(s: Stitch, rows: Stripes) -> bool { match shift_of(rows, s.rows, 0) { .Some(m) => m.by > 0, .None => false } }
+
+/// Adds a look at the area after it was scrolled. None when it doesn't fit.
+pub fn Stitch.add(mut s: Stitch, p: Pic, move rows: Stripes, near: u32) -> Option<u32> {
+    let .Some(m) = shift_of(s.rows, rows, near) else { return .None }
+    if m.by > 0 {
+        // What stays at the bottom goes, and comes again under the new rows.
+        let line = p.w.to_u64() * 4
+        let need = (s.out.h + m.by).to_u64() * line
+        if need > s.out.px.len() {
+            // Room for a few more looks at once.
+            let more = std.Vec.zeroed_u8(need + need / 2)
+            more.copy_from_slice(0, s.out.px, 0, s.out.h.to_u64() * line)
+            s.out.px = more
+        }
+        s.out.px.copy_from_slice((s.out.h - m.tail).to_u64() * line, p.px, (p.h - m.tail - m.by).to_u64() * line, (m.tail + m.by).to_u64() * line)
+        // A menu beside the page is there once; below that only its background goes on.
+        let wide = p.w.to_u64() / COLUMNS
+        let from = (s.out.h - m.tail).to_u64()
+        for c in 0..COLUMNS {
+            if !stays(s.rows, rows, c, m) { continue }
+            for x in c * wide..(if c + 1 == COLUMNS { p.w.to_u64() } else { (c + 1) * wide }) {
+                let v = usual_in(p, x, m)
+                for y in from..from + m.by.to_u64() { for b in 0..4u64 { s.out.px[(y * p.w.to_u64() + x) * 4 + b] = (v >> (b * 8).to_u32() & 255).to_u8() } }
+            }
+        }
+        s.out.h += m.by
+        s.rows = rows
+    }
+    .Some(m.by)
+}
+
+/// Whether column `c` stayed where it is, though what is in it would have shown that it moved.
+priv fn stays(a: Stripes, b: Stripes, c: u64, m: Shift) -> bool {
+    let from = c * a.h
+    for y in 0..a.h { if a.keys[from + y] != b.keys[from + y] { return false } }
+    for y in m.head.to_u64()..a.h - m.tail.to_u64() - m.by.to_u64() { if a.keys[from + y + m.by.to_u64()] != b.keys[from + y] { return true } }
+    false
+}
+
+/// The colour that most of the pixels at `x` have, between what stays at the top and at the bottom.
+priv fn usual_in(p: Pic, x: u64, m: Shift) -> u32 {
+    let best: u32 = 0
+    let lead: u64 = 0
+    for y in m.head.to_u64()..(p.h - m.tail).to_u64() {
+        let v = std.bytes.load_u32_le(p.px, (y * p.w.to_u64() + x) * 4)
+        if lead == 0 { best = v }
+        if v == best { lead += 1 } else { lead -= 1 }
+    }
+    best
+}
+
+/// The long picture, without the room that was kept for more.
+pub fn Stitch.finish(mut s: Stitch) -> Pic {
+    let p = std.mem.replace(mut s.out, Pic {})
+    p.px.truncate(p.w.to_u64() * p.h.to_u64() * 4)
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Something like a page of text, `h` rows high.
+@overflow(wrap)
+priv fn test_page_of(w: u32, h: u32, repeats: u32) -> Pic {
+    let p = Pic.blank(w, h)
+    p.dab(0, 0, w, h, WHITE)
+    let seed: u32 = 7
+    for row in 0..h / 20 {
+        // With `repeats` every so many lines are the same again.
+        if repeats > 0 && row % repeats == 0 { seed = 7 }
+        let x: u32 = 10
+        while x + 30 < w {
+            seed = seed * 1103515245 + 12345
+            let long = 4 + (seed >> 16) % 24
+            p.dab(x, row * 20 + 4 + (seed >> 20) % 4, long, 8 + (seed >> 24) % 4, rgb((seed >> 8 & 127).to_u8(), 20, 40))
+            x += long + 6
+        }
+    }
+    p
+}
+
+/// What an area `h` high shows of it from row `top` on, with a header, a footer and a menu that stay.
+priv fn test_look(page: Pic, top: u32, h: u32, head: u32, tail: u32, side: u32) -> Pic {
+    let p = page.part(0, top, page.w, h)
+    if head > 0 {
+        p.dab(0, 0, p.w, head, rgb(30, 60, 200))
+        p.dab(20, 8, 60, 10, WHITE)
+    }
+    if tail > 0 {
+        p.dab(0, h - tail, p.w, tail, rgb(200, 60, 20))
+        p.dab(50, h - tail + 6, 90, 8, WHITE)
+    }
+    if side > 0 {
+        p.dab(0, head, side, h - head - tail, rgb(40, 40, 44))
+        for i in 0u32..8u32 { p.dab(8, head + 10 + i * 22, side - 20, 9, WHITE) }
+    }
+    p
+}
+
+test "a page is put together from what was seen of it" {
+    let page = test_page_of(480, 2400, 0)
+    for (head, tail, side) in [(0u32, 0u32, 0u32), (40, 0, 0), (0, 30, 0), (40, 30, 0), (40, 30, 120)] {
+        let s = Stitch.new(test_look(page, 0, 400, head, tail, side))
+        let top: u32 = 0
+        for by in [120u32, 240, 7, 200, 1, 233, 120] {
+            top += by
+            let p = test_look(page, top, 400, head, tail, side)
+            let r = stripes_of(p)
+            assert s.add(p, move r, 200) == .Some(by)
+        }
+        assert s.out.h == 400 + top
+        // Between what stays at the top and at the bottom it is the page itself.
+        let same = true
+        for y in head..s.out.h - tail { for x in [side + 3, 200u32, 333, 470] { if s.out.at(x, y) != page.at(x, y) { same = false } } }
+        assert same
+        if tail > 0 { assert s.out.at(1, s.out.h - 1) == rgb(200, 60, 20) && s.out.at(1, 400) != rgb(200, 60, 20) }
+        // The menu is there once: from the second screenful on there are none of its words.
+        if side > 0 {
+            let words = 0u32
+            for y in 400 - tail..s.out.h - tail { for x in 0..side - 8 { if s.out.at(x, y) != rgb(40, 40, 44) { words += 1 } } }
+            assert words == 0 && s.out.at(8, head + 10) == WHITE
+        }
+        // The end of the page: nothing moves any more.
+        let p = test_look(page, top, 400, head, tail, side)
+        let r = stripes_of(p)
+        assert s.add(p, move r, 200) == .Some(0) && s.out.h == 400 + top
+        let all = s.finish()
+        assert all.h == 400 + top && all.px.len() == all.h.to_u64() * 480 * 4
+    }
+}
+
+test "rows that repeat are told apart by how far it should have moved" {
+    let page = test_page_of(480, 2000, 3)
+    let s = Stitch.new(test_look(page, 0, 400, 0, 0, 0))
+    let p = test_look(page, 190, 400, 0, 0, 0)
+    let r = stripes_of(p)
+    assert s.add(p, move r, 170) == .Some(190)
+}
+
+test "letters may come out a shade different" {
+    let page = test_page_of(480, 1200, 0)
+    let s = Stitch.new(test_look(page, 0, 400, 0, 0, 0))
+    let p = test_look(page, 150, 400, 0, 0, 0)
+    for y in 0..400u64 { for x in 0..480u64 { if (x * 7 + y * 3) % 5 == 0 { p.px[(y * 480 + x) * 4 + 1] = p.px[(y * 480 + x) * 4 + 1] ^ 1 } } }
+    let r = stripes_of(p)
+    assert s.add(p, move r, 150) == .Some(150)
+}
+
+/// Covers half of what is seen, in every column, and never looks the same.
+priv fn test_clip(mut p: Pic, from: u32, tint: u32) {
+    for y in 0..200u32 { p.dab(0, from + y, p.w, 1, rgb((y * 7 + tint & 255).to_u8(), (y * 3 & 255).to_u8(), (tint * 5 + y & 255).to_u8())) }
+}
+
+test "a clip that plays in the page doesn't matter" {
+    let page = test_page_of(480, 2400, 0)
+    let one = test_look(page, 100, 400, 40, 0, 0)
+    test_clip(mut one, 190, 3)
+    let s = Stitch.new(one)
+    let two = test_look(page, 230, 400, 40, 0, 0)
+    test_clip(mut two, 60, 91)
+    let r = stripes_of(two)
+    assert s.add(two, move r, 90) == .Some(130)
+    // Only the clip has gone on.
+    let three = test_look(page, 230, 400, 40, 0, 0)
+    test_clip(mut three, 60, 55)
+    let r3 = stripes_of(three)
+    assert s.add(three, move r3, 90) == .Some(0)
+    // Somebody turned the wheel back.
+    assert s.is_above(stripes_of(test_look(page, 200, 400, 40, 0, 0)))
+}
+
+test "another page doesn't fit" {
+    let s = Stitch.new(test_look(test_page_of(480, 1200, 0), 0, 400, 0, 0, 0))
+    let p = test_page_of(480, 400, 0).turned(.Mirror)
+    let r = stripes_of(p)
+    assert s.add(p, move r, 150) is .None && s.out.h == 400
+    let blank = Pic.blank(480, 400)
+    let q = stripes_of(blank)
+    assert s.add(blank, move q, 150) is .None
+}

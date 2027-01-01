@@ -1,0 +1,720 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The small card in the corner: what was just done, with a button for what may come next.
+/// Hold it anywhere and push it to the right to be rid of it, like Windows' own.
+namespace bloodwidow
+
+/// What a card says.
+pub struct Message {
+    title: str = ""
+    body: str = ""
+    /// The picture it is about; the card holds on to it.
+    shot: Shot = Shot {}
+    /// Where that was taken: the card appears on the same display.
+    at: Option<Area> = .None
+    /// A file that was written.
+    saved: str = ""
+    /// A web address that can be opened.
+    link: str = ""
+    /// Offers the settings.
+    settings: bool = false
+    /// A newer version that can be fetched and installed: the button does that.
+    update: u64 = 0
+    /// Asks whether new versions should be looked for: the button turns that on.
+    ask: bool = false
+    /// How much of something is done, 0 to 1, as a bar; below 0 there is none.
+    bar: f32 = -1.0
+    /// How long it stays, 0 for as long as the settings say.
+    seconds: f32 = 0.0
+}
+
+pub fn Message.plain(title: str, body: str) -> Message { Message { title: title.clone(), body: body.clone() } }
+
+pub fn Message.copied(shot: Shot, at: Option<Area>) -> Message needs { Proc } {
+    let z = shot.size()
+    Message { title: "Copied", body: "${z.0} × ${z.1}", shot, at }
+}
+
+pub fn Message.saved_as(path: str) -> Message {
+    let end = std.text.rfind(path, "\\") ?? 0
+    Message { title: "Saved", body: path[(if end == 0 { 0u64 } else { end + 1 })..path.len()].clone(), saved: path.clone() }
+}
+
+/// What was read, on the clipboard by now: how it begins.
+pub fn Message.read(f: Found, at: Option<Area>) -> Message {
+    if f.text.len() == 0 { return Message { title: "Nothing found", body: f.why.clone(), at } }
+    let body = ""
+    let n: u64 = 0
+    for l in std.text.lines(f.text) {
+        let t = std.text.trim(std.text.replace(l, "\t", "  "))
+        if t.len() == 0 { continue }
+        if n == 3 {
+            body.push("…")
+            break
+        }
+        if n > 0 { body.push("\n") }
+        body.push(t)
+        n += 1
+    }
+    Message { title: if f.link.len() > 0 { "Link copied" } else if f.code { "QR code copied" } else { "Text copied" }, body, link: f.link.clone(), at, seconds: if f.link.len() > 0 { 8.0 } else { 0.0 } }
+}
+
+/// Asked once: nothing looks for new versions unless the answer is yes.
+pub fn Message.ask_news() -> Message {
+    Message { title: "Check for updates?", body: "Off until you turn it on. Asks GitHub for a newer version when Blood Widow starts.", ask: true, seconds: 30.0 }
+}
+
+pub fn Message.welcome() -> Message {
+    Message { title: "Welcome to Blood Widow", body: "Change its shortcuts and look any time.", settings: true, seconds: 12.0 }
+}
+
+/// The most lines a message without a button takes.
+priv const CARD_ROWS: u64 = 6
+/// How high a card with a picture is.
+priv const CARD_PICTURE: f32 = 128.0
+
+@derive(Copy, Eq)
+pub enum CardClick { Picture, Button, Close }
+
+/// The card as it is drawn.
+pub struct Slip {
+    k: Look
+    /// How large everything on it is.
+    z: f32 = 1.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    title: str = ""
+    body: str = ""
+    /// It is an address, on this many lines.
+    link_rows: u64 = 0
+    /// The picture, ready to be drawn, and its size.
+    pic: ui.ImageId = ui.ImageId.none()
+    pic_w: f32 = 0.0
+    pic_h: f32 = 0.0
+    button: str = ""
+    icon: Option<Icon> = .None
+    /// How many lines the words may take beside the button, 0 for the usual two.
+    rows: u64 = 0
+    /// How much is done, as a bar under the words; below 0 there is none.
+    bar: f32 = -1.0
+    /// A file name: one line, shortened anywhere.
+    one_line: bool = false
+    /// How much of its time is left, 0 to 1.
+    left: f32 = 1.0
+    /// Being swiped: nothing on it reacts.
+    held: bool = false
+    clicked: Option<CardClick> = .None
+}
+
+/// A measure of a card that is `z` times as large as Blood Widow's windows, in whole points so that
+/// its edges stay sharp.
+priv fn card_z(v: f32, z: f32) -> f32 { std.f32.round(v * z) }
+
+/// The same for what is centred on something: half of it is whole as well.
+priv fn card_even(v: f32, z: f32) -> f32 { 2.0 * card_z(v / 2.0, z) }
+
+/// How high a card is that has room for this many lines under its title.
+priv fn card_high(rows: u64) -> f32 { 50.0 + 18.0 * rows.to_f32() }
+
+/// How large a card with this message is: one row, higher for a longer message without a button.
+/// With a picture it is higher too, so that there is something to see.
+priv fn card_size(m: Message, z: f32) -> (f32, f32) {
+    let high: f32 = 84.0
+    if !m.shot.is_none() {
+        high = CARD_PICTURE
+    } else if m.ask {
+        high = card_high(3)
+    } else if m.update != 0 || m.bar >= 0.0 {
+        high = 84.0
+    } else if m.link.len() > 0 {
+        // Beside a button there is less room. An address is shown as far as it goes.
+        high = std.f32.max(high, card_high(link_rows(m)))
+    } else if !m.settings && m.saved.len() == 0 {
+        let rows: u64 = 0
+        for line in std.text.lines(m.body) { rows += std.num.max<u64>((letters(line) + 41) / 42, 1) }
+        high = card_high(std.num.clamp<u64>(rows, 1, CARD_ROWS))
+    }
+    (card_z(360.0, z), card_even(high, z))
+}
+
+priv fn link_rows(m: Message) -> u64 { std.num.clamp<u64>((letters(m.link) + 27) / 28, 1, 5) }
+
+/// The picture on a card that is `h` high, with `scale` pixels to a point. It leaves room for the
+/// words and the button beside it.
+priv fn card_pic(shot: Pic, k: Look, h: f32, z: f32, scale: f32) -> Pic {
+    let p = shot.tile(1.0, 1.6, std.f32.round((h - 2.0 * card_z(10.0, z)) * scale).to_u32())
+    p.round_off(k.round(R_CTRL * z * scale))
+    p
+}
+
+priv fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+priv fn on_card(mut c: Slip, move m: CardClick, move cmds: ui.Cmds<CardClick>) -> ui.Cmds<CardClick> {
+    if !c.held { c.clicked = .Some(m) }
+    cmds
+}
+
+/// `text` in lines no wider than `w`, at most `rows` of them; the last one ends in "…" when
+/// there was more.
+priv fn lines<M>(mut v: ui.View<M>, text: str, font: ui.Font, w: f32, rows: u64, anywhere: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let more = false
+    for part in std.text.lines(text) {
+        let line = ""
+        for word in std.text.split(part, " ") {
+            let next = if line.len() == 0 { word.clone() } else { "$line $word" }
+            if line.len() > 0 && !anywhere && v.measure_text(next, font) > w {
+                out.push(line.clone())
+                line = word.clone()
+            } else {
+                line = next
+            }
+        }
+        out.push(line)
+    }
+    if out.len() > rows {
+        out.truncate(rows)
+        more = true
+    }
+    for i in 0..out.len() {
+        let cut = more && i + 1 == out.len()
+        if !cut && v.measure_text(out[i], font) <= w { continue }
+        let s = out[i].clone()
+        while s.len() > 0 && v.measure_text("$s…", font) > w { s = s[0..std.text.prev_grapheme(s, s.len())].clone() }
+        out[i] = "${std.text.trim_end(s)}…"
+    }
+    out
+}
+
+/// An address in lines no wider than `w`, broken wherever a line is full.
+priv fn broken<M>(mut v: ui.View<M>, text: str, font: ui.Font, w: f32, rows: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let next = std.text.next_grapheme(text, i)
+        let more = "$line${text[i..next]}"
+        if v.measure_text(more, font) > w && line.len() > 0 {
+            if out.len() + 1 == rows {
+                while line.len() > 0 && v.measure_text("$line…", font) > w { line = line[0..std.text.prev_grapheme(line, line.len())].clone() }
+                out.push("$line…")
+                return out
+            }
+            out.push(line.clone())
+            line = text[i..next].clone()
+        } else {
+            line = more
+        }
+        i = next
+    }
+    out.push(line)
+    out
+}
+
+priv fn draw_card(c: Slip, mut v: ui.View<CardClick>) {
+    let k = c.k
+    let z = c.z
+    let style = v.style(ui.Style { bg: .Some(k.raised) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+        // Beside a picture everything stands in a column: the words above, the button below.
+        let column = !c.pic.is_none()
+        let mid = c.h / 2.0
+        let pad = card_z(10.0, z)
+        let x: f32 = if c.pic.is_none() { card_z(18.0, z) } else { pad + c.pic_w + card_z(14.0, z) }
+        // Close is a circle of this radius, in the middle at the right.
+        let r = card_even(28.0, z) / 2.0
+        let close = c.w - pad - card_z(16.0, z)
+        let end = close - r - pad
+        let close_y = if column { pad + r } else { mid }
+        let high = card_even(34.0, z)
+        let face = Face { icon: c.icon, label: c.button.clone(), h: high / z, w: if c.pic.is_none() { 0.0 } else { (close + r - x) / z }, z }
+        let bw: f32 = if c.button.len() == 0 { 0.0 } else if column { close + r - x } else { button_width(mut v, face) }
+        let button_x = if column { x } else { end - bw }
+        let button_y = if column { c.h - pad - high } else { mid - high / 2.0 }
+        if column { end = close - r - card_z(4.0, z) } else if bw > 0.0 { end = button_x - card_z(12.0, z) }
+
+        // What happened and the detail under it, in the room that is left.
+        let small = sans(13.0 * z)
+        let line = card_z(17.5, z)
+        let rows: u64 = if c.one_line { 1 } else if c.rows > 0 { c.rows } else if column { 2 } else if bw > 0.0 { 2 } else { CARD_ROWS }
+        let body = if c.link_rows > 0 { broken(mut v, c.body, small, end - x, c.link_rows) } else { lines(mut v, c.body, small, end - x, rows, c.one_line) }
+        let first = card_z(19.0, z)
+        let under = first + card_z(3.0, z)
+        let y = if column { pad + card_z(4.0, z) } else { std.f32.round(mid - (under + line * body.len().to_f32()) / 2.0) }
+        words(mut v, box(x, y, end - x, first), c.title, strong(14.5 * z), k.text)
+        for i in 0..body.len() { words(mut v, box(x, y + under + line * i.to_f32(), end - x, line), body[i], small, k.dim) }
+
+        if !c.pic.is_none() {
+            put(mut v, "pic", box(pad, (c.h - c.pic_h) / 2.0, c.pic_w, c.pic_h), ui.StyleId.none()) { mut v =>
+                v.on_click(.Picture)
+                v.describe_label("Edit the picture")
+                v.image("i", ui.Size { w: c.pic_w, h: c.pic_h }, c.pic)
+            }
+        }
+        if bw > 0.0 { put(mut v, "button", box(button_x, button_y, bw, high), ui.StyleId.none()) { mut v => button(mut v, "b", k, face, .Button) } }
+        if c.bar >= 0.0 {
+            let thick = card_z(3.0, z)
+            put(mut v, "bar", box(x, c.h - pad - thick, end - x, thick), ui.StyleId.none()) { mut v =>
+                v.canvas_static("track", ui.Size { w: end - x, h: thick }) { mut cx => draw_done(mut cx, k, end - x, thick, c.bar) }
+            }
+        }
+
+        // Close, with the time left running down around it.
+        put(mut v, "close", box(close - r, close_y - r, 2.0 * r, 2.0 * r), ui.StyleId.none()) { mut v =>
+            v.on_click(.Close)
+            v.describe_label("Dismiss")
+            let over = v.hover_within(v.scope_id()) && !c.held
+            v.canvas_static("ring", ui.Size { w: 2.0 * r, h: 2.0 * r }) { mut cx => draw_ring(mut cx, k, r, c.left, over) }
+            let cross = card_even(14.0, z)
+            put(mut v, "x", box(r - cross / 2.0, r - cross / 2.0, cross, cross), ui.StyleId.none()) { mut v => glyph(mut v, "g", .Close, cross, if over { k.text } else { k.dim }, k.square) }
+        }
+    }
+}
+
+/// How much is done, as a line of the accent colour along a track `w` wide.
+priv fn draw_done(mut c: ui.canvas.Ctx, k: Look, w: f32, h: f32, part: f32) {
+    let mid = h / 2.0
+    c.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(w, mid), ui.canvas.StrokeStyle { width: h, ink: k.surface_hi })
+    let to = w * std.f32.clamp(part, 0.0, 1.0)
+    if to > 0.0 { c.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(to, mid), ui.canvas.StrokeStyle { width: h, ink: k.accent }) }
+}
+
+/// The close button's ring, `r` from its middle to its outer edge; what is left of the time is in
+/// the accent colour, running out clockwise from the top.
+priv fn draw_ring(mut c: ui.canvas.Ctx, k: Look, r: f32, left: f32, over: bool) {
+    let track = ui.canvas.StrokeStyle { width: 2.0, ink: k.surface_hi }
+    let time = ui.canvas.StrokeStyle { width: 2.0, ink: k.accent }
+    let mid = ui.canvas.Pt.new(r, r)
+    let far = 2.0 * r - 1.0
+    if k.square {
+        // Along a square, from the middle of the top.
+        let p = [(r, 1.0f32), (far, 1.0), (far, far), (1.0, far), (1.0, 1.0), (r, 1.0)]
+        for i in 0u64..5u64 { c.line(ui.canvas.Pt.new(p[i].0, p[i].1), ui.canvas.Pt.new(p[i + 1].0, p[i + 1].1), track) }
+        let from = 1.0 - left
+        let at: f32 = 0.0
+        for i in 0u64..5u64 {
+            let long: f32 = if i == 0 || i == 4 { 0.125 } else { 0.25 }
+            let t = std.f32.clamp((from - at) / long, 0.0, 1.0)
+            at += long
+            if t >= 1.0 { continue }
+            let a = ui.canvas.Pt.new(std.f32.lerp(p[i].0, p[i + 1].0, t), std.f32.lerp(p[i].1, p[i + 1].1, t))
+            c.line(a, ui.canvas.Pt.new(p[i + 1].0, p[i + 1].1), time)
+        }
+        return
+    }
+    let turn: f32 = 6.2831855
+    if over { c.arc(mid, r / 2.0 - 1.0, 0.0, turn, ui.canvas.StrokeStyle { width: r - 2.0, ink: k.surface_hi }) }
+    c.arc(mid, r - 1.0, 0.0, turn, track)
+    if left > 0.0 { c.arc(mid, r - 1.0, turn * (1.0 - left) - turn / 4.0, turn * 0.75, time) }
+}
+
+// ---------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------
+
+/// Swipe to dismiss: right follows the pointer, left only gives a little. Let go past a third
+/// of its width, or with a flick, and it flies off; else it springs back.
+@derive(Copy)
+pub enum Swipe {
+    No
+    /// Held, but not moved far enough yet: a click stays a click.
+    Pressed { x0: i32 }
+    Moving { x0: i32 }
+    Gliding { start: u64, from: f32, to: f32, length: u64, away: bool }
+}
+
+pub struct Toast {
+    pane: Pane<CardClick>
+    card: Slip
+    says: Message = Message {}
+    up: bool = false
+    /// Where it rests, in pixels, and the display that is on.
+    home: Area = Area {}
+    screen: Area = Area {}
+    scale: f32 = 1.0
+    /// Where it is right now.
+    x: i32 = 0
+    /// Its right side is cut off at the display's edge.
+    cut: bool = false
+    started: u64 = 0
+    /// When it was last looked after.
+    shown: u64 = 0
+    seconds: f32 = 4.0
+    over: bool = false
+    swipe: Swipe = .No
+    /// The pointer's way over the last moments: when, and where on the desktop.
+    trail: Vec<(u64, i32)> = []
+    /// When it began to slide in, 0 when it has arrived.
+    slide: u64 = 0
+    still: bool = false
+    trial: bool = false
+    /// Where the pointer is, from the messages (for tests).
+    pointer: i32 = 0
+    /// Windows leaves it out of captures, so a capture needn't wait until it is gone.
+    unseen: bool = false
+}
+
+priv const SLIDE_PX: f32 = 32.0
+priv const SLIDE_FOR: u64 = 170_000_000
+/// How far the pointer has to move before a press becomes a swipe, in points.
+priv const SWIPE_START: f32 = 8.0
+
+priv fn card_pane(k: Look) -> Option<Pane<CardClick>> needs { Sys, ui.WindowHost } {
+    let mode = ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .NonActivating }
+    let z = card_size(Message {}, 1.0)
+    let .Some(p) = Pane.open<CardClick>(z.0, z.1, "Blood Widow", k.p.light, mode) else { return .None }
+    let _ = load_fonts(mut p.sh)
+    .Some(p)
+}
+
+pub fn Toast.open(k: Look, trial: bool) -> Option<Toast> needs { Sys, ui.WindowHost } {
+    // Its window is made when there is something to say.
+    let t = Toast { pane: Pane.none<CardClick>(), card: Slip { k }, trial, still: animations_off() }
+    .Some(t)
+}
+
+priv fn Toast.settle_in(mut t: Toast) needs { Sys } {
+    if t.trial { hook_pointer(t.pane.window, true) }
+    let k = t.card.k
+    t.dress(k)
+    // Never in a capture.
+    t.unseen = Win.exclude(t.pane.window, 0x11) != 0
+}
+
+/// Lets the window go while there is nothing to say; the next message makes a new one, which takes
+/// about 40 ms, at a moment when nobody waits for it, and saves a few megabytes until then.
+pub fn Toast.rest(mut t: Toast) needs { Sys, ui.WindowHost } {
+    if t.up || t.pane.window == 0 { return }
+    let frames = t.pane.frames
+    t.pane.close()
+    t.pane.frames = frames
+    t.card.pic = ui.ImageId.none()
+}
+
+/// What the card says about this message, and how large.
+pub fn Slip.fill(mut c: Slip, m: Message, z: f32) {
+    let size = card_size(m, z)
+    c.z = z
+    c.w = size.0
+    c.h = size.1
+    c.title = m.title.clone()
+    c.body = m.body.clone()
+    c.one_line = m.saved.len() > 0
+    c.link_rows = if m.link.len() > 0 { link_rows(m) } else { 0 }
+    c.clicked = .None
+    c.held = false
+    c.rows = if m.ask { 3 } else { 0 }
+    c.bar = m.bar
+    c.button = if m.settings { "Settings" } else if m.update != 0 { "Update" } else if m.ask { "Turn on" } else if !m.shot.is_none() { "Edit" } else if m.saved.len() > 0 { "Show" } else if m.link.len() > 0 { "Open" } else { "" }
+    c.icon = if m.settings { .Some(.Settings) } else if !m.shot.is_none() { .Some(.Edit) } else { .None }
+    c.pic = ui.ImageId.none()
+    c.left = 1.0
+}
+
+/// Another look: colours or corners were changed.
+pub fn Toast.dress(mut t: Toast, k: Look) needs { Win } {
+    t.card.k = k
+    if t.pane.window == 0 { return }
+    t.card.k.tips = t.pane.tips
+    let _ = window_trait(t.pane.window, 33, if k.square { 1 } else { 2 })
+    let c = k.p.line_strong
+    let _ = window_trait(t.pane.window, 34, c.r.to_u32() | c.g.to_u32() << 8 | c.b.to_u32() << 16)
+    t.pane.dirty = true
+}
+
+/// Puts the card right after its display changed: Windows has made the window larger or smaller, but
+/// not what is on it, and the corner may be somewhere else.
+pub fn Toast.refit(mut t: Toast, s: Settings) needs { Sys, ui.WindowHost } {
+    if !t.up || !(t.swipe is .No) { return }
+    let d = display_at(.Some(t.home.mid()))
+    if d.scale == t.scale && d.whole == t.screen && t.sized() { return }
+    let began = t.started
+    // As if there was none of this size yet.
+    t.card.w = 0.0
+    t.say(std.mem.replace(mut t.says, Message {}), s)
+    t.started = began
+}
+
+/// Windows has changed its size.
+pub fn Toast.shifted(t: Toast) -> bool needs { Win } { t.up && !t.sized() }
+
+priv fn Toast.sized(t: Toast) -> bool needs { Win } {
+    let r = Rect {}
+    let _ = Win.window_rect(t.pane.window, mut r)
+    r.area().w == t.home.w && r.area().h == t.home.h
+}
+
+/// Shows a message. The card on the screen takes it over if there is one.
+pub fn Toast.say(mut t: Toast, move m: Message, s: Settings) needs { Sys, ui.WindowHost } {
+    let was_up = t.up
+    if t.pane.window == 0 {
+        let frames = t.pane.frames
+        let .Some(p) = card_pane(t.card.k) else {
+            m.shot.drop()
+            return
+        }
+        t.pane = p
+        t.pane.frames = frames
+        t.settle_in()
+    }
+    let large = s.toast_size.z()
+    let z = card_size(m, large)
+    t.says.shot.drop()
+    t.says = m
+    let d = display_at(match t.says.at { .Some(a) => .Some(a.mid()), .None => .None })
+    if !(was_up && t.card.w == z.0 && t.card.h == z.1) {
+        t.scale = d.scale
+        t.screen = d.whole
+        let w = std.f32.round(z.0 * d.scale).to_i32()
+        let tall = std.f32.round(z.1 * d.scale).to_i32()
+        let gap = std.f32.round(14.0 * d.scale).to_i32()
+        t.home = area(d.work.r() - w - gap, d.work.b() - tall - gap, w, tall)
+    }
+    t.card.fill(t.says, large)
+    if !t.says.shot.is_none() {
+        let p = t.says.shot.with({ mut s => card_pic(s.pic, t.card.k, z.1, large, t.scale) }) ?? Pic {}
+        if p.w == 0 { p = card_pic(t.says.shot.pic(), t.card.k, z.1, large, t.scale) }
+        if ui.ExternalSlot.new(1) is .Some(slot) {
+            if t.pane.sh.upload_external(slot, p.px, p.w.to_u64(), p.h.to_u64(), .Bgra8) { t.card.pic = ui.ImageId.external(slot) }
+        }
+        t.card.pic_w = p.w.to_f32() / t.scale
+        t.card.pic_h = p.h.to_f32() / t.scale
+    }
+    t.seconds = std.f32.max(if t.says.seconds > 0.0 { t.says.seconds } else { s.toast_seconds }, 1.0)
+    t.swipe = .No
+    t.uncut()
+    let now = std.perf.now_ns()
+    t.started = now
+    t.slide = 0
+    let start = t.home.x
+    if !was_up && !t.still {
+        start += std.f32.round(SLIDE_PX * t.scale).to_i32()
+        t.slide = now
+    }
+    t.put(start, false)
+    // On a display with another scale Windows gives it another size.
+    if !t.sized() { t.put(start, false) }
+    t.pane.at_scale(t.scale)
+    // The library takes the new size in, and the picture is drawn before it shows.
+    let _ = t.hear(0)
+    t.pane.dirty = true
+    t.pane.ticking = false
+    let _ = t.pane.draw(t.card, t.slide != 0, draw_card)
+    t.up = true
+    t.put(start, true)
+}
+
+/// Other words and another length of the bar on the card that is up, which stays where it is.
+pub fn Toast.tell(mut t: Toast, body: str, bar: f32) {
+    if !t.up || t.says.bar < 0.0 { return }
+    t.says.body = body.clone()
+    t.says.bar = bar
+    t.card.body = body.clone()
+    t.card.bar = bar
+    t.started = std.perf.now_ns()
+    t.pane.dirty = true
+}
+
+/// Moves the window, and shows it on top of everything (a game, too) without activating it.
+priv fn Toast.put(mut t: Toast, x: i32, show: bool) needs { Win } {
+    t.x = x
+    let _ = Win.place(t.pane.window, -1, x, t.home.y, t.home.w, t.home.h, if show { 0x0050 } else { 0x0010 })
+}
+
+priv fn Toast.uncut(mut t: Toast) needs { Win } {
+    if t.cut { let _ = Win.set_region(t.pane.window, 0, 1) }
+    t.cut = false
+}
+
+pub fn Toast.hide(mut t: Toast) needs { Sys } {
+    if !t.up { return }
+    let _ = Win.show(t.pane.window, 0)
+    t.up = false
+    t.over = false
+    t.swipe = .No
+    t.slide = 0
+    t.uncut()
+    t.says.shot.drop()
+}
+
+pub fn Toast.hear(mut t: Toast, wait: u64) -> bool needs { Sys, ui.WindowHost } {
+    if t.pane.window == 0 { return false }
+    let evs = no_events()
+    let n = t.pane.sh.poll_window(wait, mut evs, mut t.pane.scene, ui.OutlineText {})
+    for i in 0..n {
+        t.pane.saw(evs[i])
+        let ev = evs[i]
+        let kind = ev.kind
+        if t.trial && ev.a >= 0 && (kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP) { t.pointer = t.x + (ev.a.to_f32() * t.scale / 16.0).to_i32() }
+        if kind == ui.engine.EV_MOVE {
+            let on = ev.a >= 0 && ev.b >= 0
+            // A little time back after the pointer leaves.
+            if t.over && !on { t.started = two_left(ev.t_ns, t.seconds) }
+            t.over = on
+            t.follow(ev.t_ns)
+        }
+        let _ = t.pane.route(mut t.card, ev, draw_card, on_card)
+        if kind == ui.engine.EV_DOWN && ui.engine.button_from_mods(ev.mods) is .Left {
+            t.card.held = false
+            t.card.clicked = .None
+            t.swipe = .Pressed { x0: t.pointer_x() }
+        }
+        if kind == ui.engine.EV_UP && ui.engine.button_from_mods(ev.mods) is .Left { t.let_go(ev.t_ns) }
+    }
+    n > 0
+}
+
+/// The pointer's place on the desktop. The system's own is right even while the window moves
+/// under it.
+priv fn Toast.pointer_x(t: Toast) -> i32 needs { Win } {
+    if t.trial { return t.pointer }
+    let p = Point {}
+    let _ = Win.cursor(mut p)
+    p.x
+}
+
+/// When a card that stays for `seconds` must have come to have two of them left (or all, if it
+/// stays for less).
+priv fn two_left(now: u64, seconds: f32) -> u64 { now - std.num.min<u64>((std.f32.max(seconds - 2.0, 0.0) * 1.0e9).to_u64(), now) }
+
+/// How far a swipe that has gone `dx` moves the card.
+priv fn give(dx: f32, scale: f32) -> f32 {
+    if dx >= 0.0 { dx } else { -24.0 * scale * (1.0 - std.f32.exp(dx / (80.0 * scale))) }
+}
+
+/// The pointer has moved.
+priv fn Toast.follow(mut t: Toast, now: u64) needs { Win } {
+    let x = t.pointer_x()
+    if t.swipe is .Pressed { x0 } {
+        let far = x - x0
+        if (if far < 0 { -far } else { far }).to_f32() <= SWIPE_START * t.scale { return }
+        t.swipe = .Moving { x0 }
+        t.trail = []
+        t.card.held = true
+        t.slide = 0
+    }
+    if t.swipe is .Moving { .. } {
+        // The last 90 ms count for a flick, and always the newest.
+        let kept: Vec<(u64, i32)> = []
+        for p in t.trail { if p.0 + 90_000_000 >= now { kept.push(p) } }
+        kept.push((now, x))
+        t.trail = kept
+    }
+}
+
+priv fn Toast.let_go(mut t: Toast, now: u64) needs { Win } {
+    let .Moving { x0 } = t.swipe else {
+        t.swipe = .No
+        return
+    }
+    let n = t.trail.len()
+    let last = if n > 0 { t.trail[n - 1] } else { (now, x0) }
+    let first = if n > 0 { t.trail[0] } else { last }
+    let dx = (last.1 - x0).to_f32()
+    let dt = (last.0 - first.0).to_f32() / 1.0e9
+    // A hand that stopped before letting go is not flicking.
+    let speed: f32 = if now > last.0 + 80_000_000 {
+        0.0
+    } else if dt > 0.004 {
+        (last.1 - first.1).to_f32() / dt
+    } else {
+        // All of it was heard at once, as the PC is busy: it took no longer than since the last look.
+        dx / std.f32.max((now - std.num.min<u64>(t.shown, now)).to_f32() / 1.0e9, 0.004)
+    }
+    let from = t.home.x.to_f32() + give(dx, t.scale)
+    let away = dx > t.home.w.to_f32() * 0.35 || (speed > 650.0 * t.scale && dx > 16.0 * t.scale)
+    let to = if away { t.home.r().to_f32() + 48.0 * t.scale } else { t.home.x.to_f32() }
+    let length = if t.still { 0u64 } else if away { (std.f32.clamp((to - from) / std.f32.max(speed, 2400.0 * t.scale), 0.08, 0.22) * 1.0e9).to_u64() } else { 220_000_000u64 }
+    t.swipe = .Gliding { start: now, from, to, length, away }
+}
+
+/// Moves and draws what is due. Gives the time of the next change (0: none), or closes the card
+/// when its time is up.
+pub fn Toast.show(mut t: Toast) -> u64 needs { Sys, ui.WindowHost } {
+    if !t.up { return 0 }
+    let now = std.perf.now_ns()
+    t.shown = now
+    let moving = false
+    let x = t.home.x
+    match t.swipe {
+        .Moving { x0 } => {
+            x = t.home.x + std.f32.round(give((t.pointer_x() - x0).to_f32(), t.scale)).to_i32()
+            moving = true
+        }
+        .Gliding { start, from, to, length, away } => {
+            let q = 1.0 - faded(start, now, length, false)
+            x = std.f32.round(to + (from - to) * q * q * q).to_i32()
+            moving = q > 0.0
+            if q <= 0.0 {
+                if away {
+                    t.hide()
+                    return 0
+                }
+                t.swipe = .No
+                t.card.held = false
+                t.started = two_left(now, t.seconds)
+            }
+        }
+        _ => {
+            if t.slide != 0 {
+                let q = 1.0 - faded(t.slide, now, SLIDE_FOR, false)
+                x = t.home.x + std.f32.round(SLIDE_PX * t.scale * q * q * q).to_i32()
+                if q > 0.0 { moving = true } else { t.slide = 0 }
+            }
+        }
+    }
+    if x != t.x {
+        t.put(x, true)
+        // Cut at the edge of its display instead of sliding onto the next one.
+        let seen = t.screen.r() - x
+        if seen < t.home.w {
+            let _ = Win.set_region(t.pane.window, Win.rect_region(0, 0, std.num.max<i32>(seen, 0), t.home.h), 1)
+            t.cut = true
+        } else {
+            t.uncut()
+        }
+    }
+    let waits = t.over || t.card.held
+    let gone = if waits { 0.0 } else { (now.to_i64() - t.started.to_i64()).to_f32() / 1.0e9 / t.seconds }
+    if gone >= 1.0 {
+        t.hide()
+        return 0
+    }
+    let left = 1.0 - std.f32.max(gone, 0.0)
+    if left != t.card.left {
+        t.card.left = left
+        t.pane.dirty = true
+    }
+    let _ = t.pane.draw(t.card, moving, draw_card)
+    if moving { 0 } else if waits { 0 } else { now + 33_000_000 }
+}
+
+pub fn Toast.close(mut t: Toast) needs { Sys, ui.WindowHost } {
+    t.hide()
+    if t.pane.window != 0 { t.pane.close() }
+}
+
+test "cards are as high as their message" {
+    let one = Message.plain("Nothing to paste", "The clipboard has no image.")
+    let two = Message.plain("Hotkey unavailable", "Win+Shift+S\nPrintScreen")
+    let usual = Message { settings: true }
+    assert card_size(one, 1.4) == (504.0, 96.0) && card_size(two, 1.4) == (504.0, 120.0) && card_size(usual, 1.4) == (504.0, 118.0)
+    assert card_size(usual, 1.2) == (432.0, 100.0) && card_size(usual, 1.0) == (360.0, 84.0)
+    // With a picture: between one row and the longest text.
+    let long = Message.plain("Text copied", "1\n2\n3\n4\n5\n6\n7\n8")
+    let pic = Message { shot: Shot { raw: 1 } }
+    for z in [(0.85f32, 134.0f32, 108.0f32), (1.0, 158.0, 128.0), (1.2, 190.0, 154.0)] { assert card_size(long, z.0).1 == z.1 && card_size(pic, z.0).1 == z.2 }
+    assert give(100.0, 1.0) == 100.0 && give(-1000.0, 1.0) > -24.1 && give(-1000.0, 1.0) < -23.9
+    assert Message.saved_as("C:\\a\\b.png").body == "b.png"
+}
+
+test "a card that was held has two seconds left" {
+    let s: u64 = 1_000_000_000
+    assert two_left(100 * s, 6.0) == 96 * s && two_left(100 * s, 2.0) == 100 * s && two_left(100 * s, 1.5) == 100 * s
+    // Right after the PC was started.
+    assert two_left(s, 12.0) == 0
+}

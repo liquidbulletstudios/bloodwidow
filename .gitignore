@@ -1,0 +1,13 @@
+# What a build makes
+/dist/
+*.pdb
+*.obj
+*.profraw
+*.profdata
+# Tools fetched for packaging
+/packaging/.tools/
+# Editors and Windows
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini

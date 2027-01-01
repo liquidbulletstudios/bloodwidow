@@ -1,0 +1,339 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The look: quiet surfaces told apart by tone instead of lines, sentence case, one family of
+/// type, and the accent kept for the one main action, what is switched on and what you are
+/// selecting. One idea runs through every window: the screen is dim, and what is lit and framed
+/// is what you get.
+namespace bloodwidow
+
+@derive(Copy, Eq, Show)
+pub struct Rgb { r: u8 = 0, g: u8 = 0, b: u8 = 0 }
+
+priv const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+priv const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+/// The accent when none is chosen.
+priv const RED: Rgb = Rgb { r: 236, g: 32, b: 45 }
+/// How dark the screen goes around a selection when not customised (0 to 255).
+priv const DIM: u8 = 140
+
+priv fn rgb(r: u8, g: u8, b: u8) -> Rgb { Rgb { r, g, b } }
+
+priv fn ink(c: Rgb) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, 1.0) }
+
+priv fn ink_a(c: Rgb, alpha: u8) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, alpha.to_f32() / 255.0) }
+
+priv fn white_a(alpha: u8) -> ui.Color { ink_a(WHITE, alpha) }
+
+priv fn black_a(alpha: u8) -> ui.Color { ink_a(BLACK, alpha) }
+
+/// The colours the user has chosen. None keeps the built-in one for that part.
+@derive(Copy, Eq)
+pub struct Colours {
+    accent: Option<Rgb> = .None
+    /// Its brightness decides light or dark for everything else.
+    background: Option<Rgb> = .None
+    cards: Option<Rgb> = .None
+    text: Option<Rgb> = .None
+    /// What is chosen: the option, tab or tool in use.
+    banner: Option<Rgb> = .None
+    selection: Option<Rgb> = .None
+    dim: Option<u8> = .None
+}
+
+pub struct Preset { name: str, c: Colours }
+
+/// Ready-made looks. The first is the built-in one.
+priv fn presets() -> Vec<Preset> {
+    [
+        Preset { name: "Blood", c: Colours {} },
+        Preset { name: "LIQUIDBULLET", c: Colours { accent: .Some(rgb(255, 107, 20)), background: .Some(rgb(0, 0, 0)), cards: .Some(rgb(18, 18, 20)), text: .Some(rgb(244, 243, 240)) } },
+        Preset { name: "Ice", c: Colours { accent: .Some(rgb(56, 189, 248)) } },
+        Preset { name: "Lime", c: Colours { accent: .Some(rgb(163, 230, 53)) } },
+        Preset { name: "Violet", c: Colours { accent: .Some(rgb(139, 92, 246)) } },
+        Preset { name: "Midnight", c: Colours { accent: .Some(rgb(96, 165, 250)), background: .Some(rgb(11, 16, 32)), cards: .Some(rgb(17, 24, 44)), banner: .Some(rgb(226, 232, 240)) } },
+        Preset { name: "Forest", c: Colours { accent: .Some(rgb(74, 222, 128)), background: .Some(rgb(10, 20, 15)), cards: .Some(rgb(16, 30, 23)), banner: .Some(rgb(220, 236, 226)) } },
+        Preset { name: "Sand", c: Colours { accent: .Some(rgb(194, 65, 12)), background: .Some(rgb(236, 227, 210)), cards: .Some(rgb(248, 242, 230)), text: .Some(rgb(41, 32, 22)) } },
+        Preset { name: "Mono", c: Colours { accent: .Some(rgb(235, 235, 235)), selection: .Some(rgb(255, 255, 255)) } },
+    ]
+}
+
+/// Every colour of one look, as numbers.
+@derive(Copy, Eq)
+pub struct Palette {
+    light: bool
+    bg: Rgb
+    raised: Rgb
+    surface: Rgb
+    surface_hi: Rgb
+    line: Rgb
+    line_strong: Rgb
+    text: Rgb
+    dim: Rgb
+    faint: Rgb
+    inverse: Rgb = Rgb {}
+    on_inverse: Rgb = Rgb {}
+    accent: Rgb = Rgb {}
+    on_accent: Rgb = Rgb {}
+    selection: Rgb = Rgb {}
+    shade: u8 = 140
+}
+
+priv const LIGHT: Palette = Palette {
+    light: true
+    bg: Rgb { r: 242, g: 241, b: 238 }
+    raised: Rgb { r: 255, g: 255, b: 255 }
+    surface: Rgb { r: 231, g: 229, b: 224 }
+    surface_hi: Rgb { r: 218, g: 215, b: 208 }
+    line: Rgb { r: 222, g: 219, b: 212 }
+    line_strong: Rgb { r: 196, g: 192, b: 184 }
+    text: Rgb { r: 17, g: 17, b: 17 }
+    dim: Rgb { r: 84, g: 82, b: 78 }
+    faint: Rgb { r: 110, g: 107, b: 101 }
+}
+
+priv const DARK: Palette = Palette {
+    light: false
+    bg: Rgb { r: 14, g: 14, b: 15 }
+    raised: Rgb { r: 24, g: 24, b: 26 }
+    surface: Rgb { r: 35, g: 35, b: 38 }
+    surface_hi: Rgb { r: 48, g: 48, b: 52 }
+    line: Rgb { r: 40, g: 40, b: 44 }
+    line_strong: Rgb { r: 66, g: 66, b: 72 }
+    text: Rgb { r: 244, g: 243, b: 240 }
+    dim: Rgb { r: 172, g: 170, b: 165 }
+    faint: Rgb { r: 134, g: 132, b: 127 }
+}
+
+/// The built-in look in the dark: black, with a trace of red in every grey.
+priv const NIGHT: Palette = Palette {
+    light: false
+    bg: Rgb { r: 0, g: 0, b: 0 }
+    raised: Rgb { r: 20, g: 17, b: 18 }
+    surface: Rgb { r: 32, g: 27, b: 28 }
+    surface_hi: Rgb { r: 47, g: 40, b: 42 }
+    line: Rgb { r: 38, g: 32, b: 33 }
+    line_strong: Rgb { r: 67, g: 56, b: 59 }
+    text: Rgb { r: 246, g: 241, b: 241 }
+    dim: Rgb { r: 176, g: 166, b: 167 }
+    faint: Rgb { r: 139, g: 128, b: 130 }
+}
+
+/// Straight blend of the sRGB values: 0 gives `a`, 1 gives `b`.
+priv fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    rgb(mix1(a.r, b.r, t), mix1(a.g, b.g, t), mix1(a.b, b.b, t))
+}
+
+priv fn mix1(x: u8, y: u8, t: f32) -> u8 {
+    std.f32.clamp(std.f32.round(x.to_f32() + (y.to_f32() - x.to_f32()) * t), 0.0, 255.0).to_u8()
+}
+
+/// WCAG relative luminance, 0 (black) to 1 (white).
+priv fn luminance(c: Rgb) -> f32 {
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+priv fn linear(v: u8) -> f32 {
+    let x = v.to_f32() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// WCAG contrast, 1 (the same) to 21.
+priv fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+/// Whichever of the two reads better on `bg`.
+priv fn readable_on(bg: Rgb, dark: Rgb, light: Rgb) -> Rgb {
+    if contrast(bg, dark) >= contrast(bg, light) { dark } else { light }
+}
+
+/// The two backgrounds text has to be read on, by how close they come to it.
+priv fn worst(c: Rgb, p: Palette) -> f32 { std.f32.min(contrast(c, p.raised), contrast(c, p.bg)) }
+
+/// Fainter than the text, but never so faint that it is hard to read.
+priv fn soft(p: Palette, by: f32, least: f32) -> Rgb {
+    for i in 0u32..21u32 {
+        let c = mix(p.text, p.raised, by * (1.0 - i.to_f32() / 20.0))
+        if worst(c, p) >= least { return c }
+    }
+    p.text
+}
+
+/// Works out a look from the user's colours; `want_light` is what the settings ask for.
+priv fn palette(want_light: bool, c: Colours) -> Palette {
+    let light = match c.background { .Some(b) => luminance(b) > 0.35, .None => want_light }
+    let p = if light { LIGHT } else { DARK }
+    // The screen dim is not part of the look.
+    if !light && (Colours { dim: .None, ..c }) == (Colours {}) { p = NIGHT }
+
+    let own = c.background is .Some(_) || c.cards is .Some(_)
+    if own {
+        // A background or card colour of one's own: the shades in between follow from it.
+        p.bg = c.background ?? p.bg
+        p.raised = c.cards ?? mix(p.bg, WHITE, if light { 0.75 } else { 0.05 })
+        p.text = readable_on(p.raised, LIGHT.text, DARK.text)
+    }
+    if c.text is .Some(t) { p.text = t }
+    if own {
+        // Steps from whichever of the two is nearer the text, so they show on both.
+        let near = if contrast(p.bg, p.text) < contrast(p.raised, p.text) { p.bg } else { p.raised }
+        p.surface = mix(near, p.text, 0.06)
+        p.surface_hi = mix(near, p.text, 0.13)
+        p.line = mix(p.raised, p.text, 0.10)
+        p.line_strong = mix(p.raised, p.text, 0.24)
+    }
+    if own || c.text is .Some(_) {
+        p.dim = soft(p, 0.30, 6.0)
+        p.faint = soft(p, 0.44, 4.6)
+    }
+
+    // An accent that would vanish into the background gives way to the text colour.
+    let accent = c.accent ?? RED
+    p.accent = if worst(accent, p) > 1.3 { accent } else { p.text }
+    p.on_accent = readable_on(p.accent, BLACK, WHITE)
+    p.inverse = c.banner ?? p.text
+    p.on_inverse = if c.banner is .Some(_) { readable_on(p.inverse, LIGHT.text, DARK.text) } else { p.bg }
+    p.selection = c.selection ?? p.accent
+    p.shade = c.dim ?? DIM
+    p
+}
+
+/// The look as it is drawn: the same colours ready for the graphics card.
+@derive(Copy)
+pub struct Look {
+    p: Palette
+    /// No round corners. Nothing in the program asks for that at the moment.
+    square: bool
+    bg: ui.Color
+    raised: ui.Color
+    surface: ui.Color
+    surface_hi: ui.Color
+    line: ui.Color
+    line_strong: ui.Color
+    text: ui.Color
+    dim: ui.Color
+    faint: ui.Color
+    inverse: ui.Color
+    on_inverse: ui.Color
+    accent: ui.Color
+    accent_hover: ui.Color
+    accent_press: ui.Color
+    on_accent: ui.Color
+    selection: ui.Color
+    /// Where the buttons of this window say that the pointer is over them (see `Tips`).
+    tips: u64 = 0
+}
+
+pub fn Look.new(want_light: bool, c: Colours, square: bool) -> Look {
+    let p = palette(want_light, c)
+    Look {
+        p, square
+        bg: ink(p.bg), raised: ink(p.raised), surface: ink(p.surface), surface_hi: ink(p.surface_hi)
+        line: ink(p.line), line_strong: ink(p.line_strong)
+        text: ink(p.text), dim: ink(p.dim), faint: ink(p.faint)
+        inverse: ink(p.inverse), on_inverse: ink(p.on_inverse)
+        accent: ink(p.accent), accent_hover: ink(mix(p.accent, WHITE, 0.16)), accent_press: ink(mix(p.accent, BLACK, 0.12)), on_accent: ink(p.on_accent)
+        selection: ink(p.selection)
+    }
+}
+
+/// A see-through colour for a window whose background is the desktop itself. Windows lays the
+/// window over the desktop with plain arithmetic while the library blends in linear light, so
+/// the colour is bent the other way first.
+priv fn glass(c: Rgb, alpha: u8) -> ui.Color {
+    let a = alpha.to_f32() / 255.0
+    ui.Color.srgb(bent(c.r, a), bent(c.g, a), bent(c.b, a), a)
+}
+
+priv fn bent(v: u8, a: f32) -> u8 {
+    if a <= 0.0 { return v }
+    let x = v.to_f32() / 255.0 * a
+    let l: f32 = if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+    let y = std.f32.min(l / a, 1.0)
+    let e: f32 = if y <= 0.0031308 { y * 12.92 } else { 1.055 * std.f32.pow(y, 1.0 / 2.4) - 0.055 }
+    (e * 255.0 + 0.5).to_u8()
+}
+
+/// A corner radius of `r`, or none with square corners.
+pub fn Look.round(k: Look, r: f32) -> f32 { if k.square { 0.0 } else { r } }
+
+/// How dark the screen goes around a selection, 0 to 1, laid over the live picture by Windows.
+pub fn Look.shade(k: Look) -> f32 { k.p.shade.to_f32() / 255.0 }
+
+/// The same darkness for a shade drawn over a picture inside a window: the library blends in
+/// linear light, where the same amount looks weaker.
+pub fn Look.shade_inside(k: Look) -> f32 { linear_shade(k.shade()) }
+
+priv fn linear_shade(a: f32) -> f32 { 1.0 - std.f32.pow(1.0 - a, 2.2) }
+
+// Corner radius of controls and panels.
+priv const R_CTRL: f32 = 8.0
+priv const R_PANEL: f32 = 14.0
+
+// Type. Windows' own face for words, JetBrains Mono for numbers that change under the pointer.
+priv const FACE_MONO: u8 = 16
+priv const FACE_MONO_BOLD: u8 = 17
+
+priv fn sans(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_REGULAR) }
+
+priv fn strong(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_SEMIBOLD) }
+
+priv fn mono(size: f32) -> ui.Font { ui.Font.sized(size, FACE_MONO) }
+
+/// "#EC202D"
+priv fn hex(c: Rgb) -> str {
+    let s = "#"
+    std.text.push_hex_u64_upper(mut s, (c.r.to_u64() << 16) | (c.g.to_u64() << 8) | c.b.to_u64(), 6)
+    s
+}
+
+priv fn parse_hex(s: str) -> Option<Rgb> {
+    let t = std.text.trim(s)
+    if t.starts_with("#") { t = t[1..t.len()].clone() }
+    if t.len() != 6 { return .None }
+    let v = try { std.num.parse_u64_radix(t, 16)? } catch { _ => return .None }
+    .Some(rgb((v >> 16).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()))
+}
+
+@derive(Copy, Eq)
+pub struct Hsv { h: f32 = 0.0, s: f32 = 0.0, v: f32 = 0.0 }
+
+priv fn from_hsv(c: Hsv) -> Rgb {
+    rgb(hue_part(c, 5.0), hue_part(c, 3.0), hue_part(c, 1.0))
+}
+
+priv fn hue_part(c: Hsv, n: f32) -> u8 {
+    let k = std.f32.rem_euclid(n + c.h * 6.0, 6.0)
+    std.f32.round((c.v - c.v * c.s * std.f32.clamp(std.f32.min(k, 4.0 - k), 0.0, 1.0)) * 255.0).to_u8()
+}
+
+priv fn to_hsv(c: Rgb) -> Hsv {
+    let r = c.r.to_f32() / 255.0
+    let g = c.g.to_f32() / 255.0
+    let b = c.b.to_f32() / 255.0
+    let hi = std.f32.max(r, std.f32.max(g, b))
+    let d = hi - std.f32.min(r, std.f32.min(g, b))
+    let h: f32 = if d == 0.0 { 0.0 } else if hi == r { std.f32.rem_euclid((g - b) / d, 6.0) } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    Hsv { h: h / 6.0, s: if hi == 0.0 { 0.0 } else { d / hi }, v: hi }
+}
+
+test "every look can be read" {
+    for preset in presets() {
+        for want_light in [false, true] {
+            let p = palette(want_light, preset.c)
+            assert worst(p.text, p) >= 9.0 && worst(p.dim, p) >= 5.9 && worst(p.faint, p) >= 4.4
+            assert contrast(p.on_accent, p.accent) >= 4.4 && contrast(p.on_inverse, p.inverse) >= 7.0
+            assert contrast(p.text, p.surface) >= 7.0 && contrast(p.text, p.surface_hi) >= 6.0
+        }
+    }
+}
+
+test "colours survive the way through text and hue" {
+    for c in [RED, rgb(1, 2, 3), rgb(250, 128, 9), WHITE, BLACK] {
+        assert parse_hex(hex(c)) == .Some(c)
+        assert from_hsv(to_hsv(c)) == c
+    }
+    assert parse_hex("#12345") is .None && parse_hex("zz0000") is .None
+}

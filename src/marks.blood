@@ -1,0 +1,596 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// What the editor puts on a picture: arrows, boxes, lines, text. Everything is kept in the
+/// picture's own pixels and painted the same way for the screen and for the file.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum Tool { Select, Crop, Arrow, Line, Rect, Ellipse, Pen, Highlighter, Text, Step, Blocks, Soft, Spot, Erase, Loupe, Measure, Picker, Read, Image }
+
+/// The tools of the rail, two in a row; `Image` is what a pasted picture is.
+priv const TOOLS: [Tool; 18] = [
+    Tool.Select, Tool.Crop, Tool.Arrow, Tool.Line, Tool.Rect, Tool.Ellipse, Tool.Pen, Tool.Highlighter, Tool.Text, Tool.Step
+    Tool.Blocks, Tool.Soft, Tool.Spot, Tool.Erase, Tool.Loupe, Tool.Measure, Tool.Picker, Tool.Read
+]
+
+pub fn Tool.icon(t: Tool) -> Icon {
+    match t {
+        .Select => .Select, .Arrow => .Arrow, .Line => .Line, .Rect => .Rect, .Ellipse => .Ellipse, .Pen => .Pen
+        .Highlighter => .Highlighter, .Text => .Text, .Blocks => .Blur, .Step => .Step, .Crop => .Crop
+        .Soft => .Soft, .Spot => .Spot, .Erase => .Erase, .Loupe => .Loupe, .Measure => .Measure, .Picker => .Picker, .Read => .Words, .Image => .Picture
+    }
+}
+
+pub fn Tool.name(t: Tool) -> str {
+    match t {
+        .Select => "Select and move", .Arrow => "Arrow", .Line => "Line", .Rect => "Rectangle", .Ellipse => "Ellipse", .Pen => "Pen"
+        .Highlighter => "Highlighter", .Text => "Text", .Blocks => "Pixelate", .Step => "Numbered step", .Crop => "Crop"
+        .Soft => "Blur", .Spot => "Spotlight", .Erase => "Erase", .Loupe => "Magnify", .Measure => "Measure", .Picker => "Pick a colour"
+        .Read => "Copy text or QR code", .Image => "Picture"
+    }
+}
+
+/// The letter that takes it in hand.
+pub fn Tool.key(t: Tool) -> str {
+    match t {
+        .Select => "V", .Arrow => "A", .Line => "L", .Rect => "R", .Ellipse => "E", .Pen => "P"
+        .Highlighter => "H", .Text => "T", .Blocks => "B", .Step => "N", .Crop => "C"
+        .Soft => "U", .Spot => "S", .Erase => "X", .Loupe => "M", .Measure => "D", .Picker => "I", .Read => "O", .Image => ""
+    }
+}
+
+/// It changes the picture itself, so it lies under everything that is drawn.
+pub fn Tool.is_low(t: Tool) -> bool { t == .Blocks || t == .Soft || t == .Erase }
+
+/// What is painted first has the lowest: changes to the picture, the dark around spots, drawings.
+pub fn Tool.rank(t: Tool) -> u32 { if t.is_low() { 0 } else if t == .Spot { 1 } else { 2 } }
+
+/// It has a colour.
+pub fn Tool.has_ink(t: Tool) -> bool {
+    match t { .Arrow | .Line | .Rect | .Ellipse | .Pen | .Highlighter | .Text | .Step | .Loupe | .Measure => true, _ => false }
+}
+
+/// It can be see-through; a spotlight's is how dark the rest goes.
+pub fn Tool.has_alpha(t: Tool) -> bool {
+    match t { .Arrow | .Line | .Rect | .Ellipse | .Pen | .Highlighter | .Text | .Step | .Spot | .Image => true, _ => false }
+}
+
+/// What its size is called, and between what it can be; none has no size.
+pub fn Tool.sizes(t: Tool) -> Option<(str, f32, f32)> {
+    match t {
+        .Text => .Some(("Size", TEXT_MIN, TEXT_MAX))
+        .Loupe => .Some(("Zoom", ZOOM_MIN, ZOOM_MAX))
+        .Blocks | .Soft => .Some(("Strength", 1.0, STROKE_MAX))
+        .Step => .Some(("Size", 1.0, STROKE_MAX))
+        .Arrow | .Line | .Rect | .Ellipse | .Pen | .Highlighter | .Measure => .Some(("Thickness", 1.0, STROKE_MAX))
+        _ => .None
+    }
+}
+
+/// What its two styles are called, plain and filled.
+pub fn Tool.styles(t: Tool) -> Option<(str, str)> {
+    match t { .Rect | .Ellipse => .Some(("Outline", "Filled")), .Arrow => .Some(("One end", "Both ends")), .Text => .Some(("Plain", "On colour")), _ => .None }
+}
+
+pub struct Mark {
+    /// The tool that made it.
+    tool: Tool
+    ink: Rgb = Rgb {}
+    width: f32 = 4.0
+    /// Its two ends or opposite corners; a text or number is at the first. Of a detail shown
+    /// larger these are where that is, and `way` has the corners of what it shows.
+    a: Dot = Dot {}
+    b: Dot = Dot {}
+    /// The second of its two styles.
+    filled: bool = false
+    /// The way the pen went.
+    way: Vec<Dot> = []
+    text: str = ""
+    /// Of a text how high it is; how often a detail is enlarged.
+    size: f32 = 28.0
+    /// How wide the text is, in ems.
+    ems: f32 = 0.0
+    /// A step's number; which of the editor's pictures it shows.
+    n: u32 = 0
+    alpha: u8 = 255
+    hidden: bool = false
+}
+
+/// A highlighter is this much wider than the size says, and see-through.
+priv const GLOW_WIDE: f32 = 4.0
+priv const GLOW_INK: u32 = 96
+
+/// The size of the blocks that hide what is under a pixelated part.
+priv fn blur_block(width: f32) -> f32 { std.f32.max(std.f32.round(6.0 + width * 2.0), 2.0) }
+
+/// The strokes across the ends of a measure.
+priv fn tick(width: f32) -> f32 { 5.0 + width * 1.5 }
+
+priv fn step_radius(width: f32) -> f32 { 12.0 + width * 2.0 }
+
+/// What it is called in the list of layers.
+pub fn Mark.title(m: Mark) -> str {
+    match m.tool {
+        .Text => (std.text.split(std.text.trim(m.text), "\n")[0]).clone()
+        .Step => "Step ${m.n}"
+        .Measure => "Measure, ${m.reading().0}"
+        _ => m.tool.name()
+    }
+}
+
+/// Two ends rather than two corners.
+pub fn Mark.is_line(m: Mark) -> bool { m.tool == .Arrow || m.tool == .Line || m.tool == .Measure }
+
+pub fn Mark.is_box(m: Mark) -> bool {
+    match m.tool { .Rect | .Ellipse | .Blocks | .Soft | .Spot | .Erase | .Loupe | .Image | .Read => true, _ => false }
+}
+
+/// It keeps its proportions.
+pub fn Mark.is_even(m: Mark) -> bool { (m.tool == .Loupe && m.way.len() == 2) || m.tool == .Image }
+
+/// The plate a text on colour stands on.
+priv fn Mark.plate(m: Mark) -> Span {
+    let s = m.text_box()
+    Span { x0: s.x0 - m.size * 0.42, y0: s.y0 - m.size * 0.16, x1: s.x1 + m.size * 0.42, y1: s.y1 + m.size * 0.16 }
+}
+
+/// What a measure says, how high its letters are, and the plate they stand on.
+priv fn Mark.reading(m: Mark) -> (str, f32, Span) {
+    let says = "${std.f32.round(m.a.far(m.b)).to_i32()} px"
+    let size = 13.0 + m.width * 1.5
+    let half = (says.len().to_f32() * 0.6 + 0.9) * size / 2.0
+    let at = span(m.a, m.b).mid()
+    (says, size, Span { x0: at.x - half, y0: at.y - size * 0.8, x1: at.x + half, y1: at.y + size * 0.8 })
+}
+
+/// Where an arrow's shaft stops, and the three points of its head.
+priv fn arrow_shape(a: Dot, b: Dot, width: f32) -> (Dot, [Dot; 3]) {
+    let len = std.f32.max(a.far(b), 0.001)
+    let ux = (b.x - a.x) / len
+    let uy = (b.y - a.y) / len
+    let head = std.f32.min(width * 3.6 + 8.0, len * 0.6)
+    let half = head * 0.46
+    let base = dot(b.x - ux * head, b.y - uy * head)
+    let stop = dot(base.x + ux * head * 0.25, base.y + uy * head * 0.25)
+    (stop, [b, dot(base.x - uy * half, base.y + ux * half), dot(base.x + uy * half, base.y - ux * half)])
+}
+
+/// The box a text fills.
+pub fn Mark.text_box(m: Mark) -> Span {
+    let rows: u32 = 1
+    for i in 0..m.text.len() { if m.text.byte(i) == 10 { rows += 1 } }
+    Span { x0: m.a.x, y0: m.a.y, x1: m.a.x + m.ems * m.size, y1: m.a.y + rows.to_f32() * m.size * LINE_EM }
+}
+
+/// Everything it paints lies in here.
+pub fn Mark.bounds(m: Mark) -> Span {
+    let half = m.width / 2.0
+    match m.tool {
+        .Arrow | .Line => {
+            let head = arrow_shape(m.a, m.b, m.width).1
+            let one = span(m.a, m.b).around(span(head[1], head[2]))
+            if m.filled {
+                let other = arrow_shape(m.b, m.a, m.width).1
+                one = one.around(span(other[1], other[2]))
+            }
+            one.grown(std.f32.max(half, 6.0))
+        }
+        .Rect | .Ellipse => span(m.a, m.b).grown(half)
+        .Pen | .Highlighter => {
+            let all = span(m.way[0], m.way[0])
+            for p in m.way { all = all.around(span(p, p)) }
+            all.grown(if m.tool == .Pen { half } else { half * GLOW_WIDE * 1.5 })
+        }
+        .Text => if m.filled { m.plate() } else { m.text_box() }
+        .Step => span(m.a, m.a).grown(step_radius(m.width))
+        .Measure => span(m.a, m.b).grown(half + tick(m.width)).around(m.reading().2)
+        .Loupe => {
+            let all = span(m.a, m.b)
+            if m.way.len() == 2 { all = all.around(span(m.way[0], m.way[1])) }
+            all.grown(m.width + 1.0)
+        }
+        _ => span(m.a, m.b)
+    }
+}
+
+/// How far `p` is from the stretch between two points.
+priv fn stretch_far(p: Dot, a: Dot, b: Dot) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = dx * dx + dy * dy
+    if long < 0.000001 { return p.far(a) }
+    let t = std.f32.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / long, 0.0, 1.0)
+    p.far(dot(a.x + dx * t, a.y + dy * t))
+}
+
+/// Whether a click at `p` means this mark; `near` is how far off still counts.
+pub fn Mark.hit(m: Mark, p: Dot, near: f32) -> bool {
+    let half = m.width / 2.0 + near
+    match m.tool {
+        .Arrow | .Line | .Measure => stretch_far(p, m.a, m.b) <= std.f32.max(half, near * 1.5)
+        .Rect => {
+            let s = span(m.a, m.b)
+            s.grown(half).has(p) && (m.filled || !s.grown(-half).has(p) || s.w() < half * 2.0 || s.h() < half * 2.0)
+        }
+        .Ellipse => {
+            let s = span(m.a, m.b)
+            let rx = std.f32.max(s.w() / 2.0, 1.0)
+            let ry = std.f32.max(s.h() / 2.0, 1.0)
+            let d = std.f32.hypot((p.x - s.mid().x) / rx, (p.y - s.mid().y) / ry)
+            let band = half / std.f32.min(rx, ry)
+            if m.filled { d <= 1.0 + band } else { std.f32.abs(d - 1.0) <= band }
+        }
+        .Pen | .Highlighter => {
+            let reach = if m.tool == .Pen { half } else { m.width * GLOW_WIDE / 2.0 + near }
+            if m.way.len() == 1 { return m.way[0].far(p) <= reach }
+            for i in 1..m.way.len() { if stretch_far(p, m.way[i - 1], m.way[i]) <= reach { return true } }
+            false
+        }
+        .Text => m.bounds().grown(near).has(p)
+        .Step => m.a.far(p) <= step_radius(m.width) + near
+        _ => span(m.a, m.b).grown(near).has(p)
+    }
+}
+
+/// Where it can be taken hold of to change its shape.
+pub fn Mark.handles(m: Mark) -> Vec<Dot> {
+    if m.is_line() { return [m.a, m.b] }
+    if !m.is_box() { return [] }
+    let s = span(m.a, m.b)
+    let all = [dot(s.x0, s.y0), dot(s.x1, s.y0), dot(s.x1, s.y1), dot(s.x0, s.y1)].to_vec()
+    // What a detail shows can be moved as well.
+    if m.tool == .Loupe && m.way.len() == 2 { all.push(span(m.way[0], m.way[1]).mid()) }
+    all
+}
+
+/// Moves handle `i` to `p`. A box keeps its opposite corner.
+pub fn Mark.pull(mut m: Mark, i: u64, p: Dot) {
+    if m.is_line() {
+        if i == 0 { m.a = p } else { m.b = p }
+    } else if i == 4 {
+        let s = span(m.way[0], m.way[1])
+        let dx = p.x - s.mid().x
+        let dy = p.y - s.mid().y
+        for n in 0u64..2u64 { m.way[n] = dot(m.way[n].x + dx, m.way[n].y + dy) }
+    } else if m.is_box() {
+        let all = m.handles()
+        let far = all[(i + 2) % 4]
+        let to = p
+        if m.is_even() {
+            let s = span(m.a, m.b)
+            let z = std.f32.max(std.f32.max(std.f32.abs(p.x - far.x) / s.w(), std.f32.abs(p.y - far.y) / s.h()), 8.0 / std.f32.min(s.w(), s.h()))
+            if m.tool == .Loupe {
+                z = std.f32.clamp(z * m.size, ZOOM_MIN, ZOOM_MAX) / m.size
+                m.size = m.size * z
+            }
+            // It stays on the side it is on.
+            to = dot(far.x + (if all[i].x < far.x { -s.w() } else { s.w() }) * z, far.y + (if all[i].y < far.y { -s.h() } else { s.h() }) * z)
+        }
+        m.a = far
+        m.b = to
+    }
+}
+
+/// Enlarges a detail this often; its middle stays.
+pub fn Mark.enlarge_to(mut m: Mark, zoom: f32) {
+    if m.way.len() != 2 { return }
+    let s = span(m.way[0], m.way[1])
+    let at = span(m.a, m.b).mid()
+    m.size = std.f32.clamp(zoom, ZOOM_MIN, ZOOM_MAX)
+    m.a = dot(at.x - s.w() * m.size / 2.0, at.y - s.h() * m.size / 2.0)
+    m.b = dot(at.x + s.w() * m.size / 2.0, at.y + s.h() * m.size / 2.0)
+}
+
+/// The number of the handle that is at `b`, for a box.
+pub fn Mark.corner(m: Mark) -> u64 {
+    if m.b.y >= m.a.y { if m.b.x >= m.a.x { 2 } else { 3 } } else if m.b.x >= m.a.x { 1 } else { 0 }
+}
+
+pub fn Mark.shift(mut m: Mark, dx: f32, dy: f32) {
+    m.a = dot(m.a.x + dx, m.a.y + dy)
+    m.b = dot(m.b.x + dx, m.b.y + dy)
+    // Of an enlarged detail only the large one moves.
+    if m.tool == .Loupe { return }
+    for i in 0..m.way.len() { m.way[i] = dot(m.way[i].x + dx, m.way[i].y + dy) }
+}
+
+/// Too small to be meant (a click with a drawing tool).
+pub fn Mark.is_tiny(m: Mark) -> bool {
+    if m.is_line() { return m.a.far(m.b) < 3.0 }
+    if m.is_box() {
+        let s = span(m.a, m.b)
+        return s.w() < 3.0 || s.h() < 3.0
+    }
+    m.tool == .Text && std.text.trim(m.text).len() == 0
+}
+
+/// Black or white, whichever is easier to read on `c`.
+priv fn number_ink(c: Rgb) -> Rgb { if 0.2126 * c.r.to_f32() + 0.7152 * c.g.to_f32() + 0.0722 * c.b.to_f32() > 150.0 { BLACK } else { WHITE } }
+
+/// Paints it on a sheet the picture lies on as `l` says, as far as it is in `clip`. `base` is the
+/// picture without marks, which pixelated, blurred and erased parts are made from; `safe` is the
+/// same after that was done, so that an enlarged detail never shows what was hidden. `art` are
+/// the pictures that were put in.
+pub fn Mark.paint(m: Mark, mut s: Sheet, base: Pic, safe: Pic, art: [Pic], l: Lay, clip: Area) needs { Win } {
+    if m.hidden { return }
+    let .Some(at) = l.span(m.bounds()).grown(2.0).pixels().overlap(clip) else { return }
+    s.touch(at)
+    let r = std.f32.max(m.width * l.z, 1.0) / 2.0
+    let a = l.put(m.a)
+    let b = l.put(m.b)
+    let box = span(a, b)
+    match m.tool {
+        .Blocks => {
+            paint_blur(mut s, base, l, span(m.a, m.b), blur_block(m.width), at)
+            return
+        }
+        .Soft => {
+            paint_soft(mut s, base, l, span(m.a, m.b), soft_reach(m.width), at)
+            return
+        }
+        .Erase => {
+            paint_erase(mut s, base, l, span(m.a, m.b), at)
+            return
+        }
+        .Image => {
+            if m.n.to_u64() < art.len() { paint_image(mut s, art[m.n.to_u64()], Span { x1: art[m.n.to_u64()].w.to_f32(), y1: art[m.n.to_u64()].h.to_f32() }, box, 0.0, m.alpha.to_u32(), at) }
+            return
+        }
+        .Loupe => {
+            m.paint_loupe(mut s, safe, l, at)
+            return
+        }
+        .Rect => {
+            if !m.filled {
+                paint_outline(mut s, box.grown(r), r * 2.0, m.ink, m.alpha.to_u32(), at)
+                return
+            }
+        }
+        // Dims everything around it: that is done for all of them at once.
+        .Spot | .Read | .Select | .Crop | .Picker => return
+        _ => {}
+    }
+    let k = Mask.over(at)
+    match m.tool {
+        .Line => k.stroke(a, b, r, .None)
+        .Arrow => {
+            let q = arrow_shape(m.a, m.b, m.width)
+            let from = m.a
+            if m.filled {
+                let o = arrow_shape(m.b, m.a, m.width)
+                from = o.0
+                k.wedge(l.put(o.1[0]), l.put(o.1[1]), l.put(o.1[2]))
+            }
+            k.stroke(l.put(from), l.put(q.0), r, .None)
+            k.wedge(l.put(q.1[0]), l.put(q.1[1]), l.put(q.1[2]))
+        }
+        .Measure => {
+            let len = std.f32.max(m.a.far(m.b), 0.001)
+            let reach = tick(m.width)
+            let nx = -(m.b.y - m.a.y) / len * reach
+            let ny = (m.b.x - m.a.x) / len * reach
+            k.stroke(a, b, r, .None)
+            for p in [m.a, m.b] { k.stroke(l.put(dot(p.x - nx, p.y - ny)), l.put(dot(p.x + nx, p.y + ny)), r, .None) }
+            let q = m.reading()
+            let plate = l.span(q.2)
+            k.rounded(plate, plate.h() * 0.28)
+            s.ink(k, m.ink, 255)
+            let size = q.1 * l.z
+            let t = Mask.over(at)
+            t.write(q.0, plate.mid().x - text_em(q.0) * size / 2.0, plate.mid().y - size * LINE_EM / 2.0, size)
+            s.ink(t, number_ink(m.ink), 255)
+            return
+        }
+        .Rect => k.block(box)
+        .Ellipse => { if m.filled { k.oval(box) } else { k.ring(box, r) } }
+        .Pen => {
+            if m.way.len() == 1 { k.stroke(l.put(m.way[0]), l.put(m.way[0]), r, .None) }
+            for i in 1..m.way.len() { k.stroke(l.put(m.way[i - 1]), l.put(m.way[i]), r, .None) }
+        }
+        .Highlighter => {
+            let half = r * GLOW_WIDE
+            let n = m.way.len()
+            if n == 1 { k.stroke(l.put(m.way[0]), l.put(m.way[0]), half, .Some((half, half))) }
+            for i in 1..n {
+                // Flat at both ends of the line, round where it bends.
+                let p = l.put(m.way[i - 1])
+                let q = l.put(m.way[i])
+                k.stroke(p, q, half, .Some((if i == 1 { half } else { 0.0 }, if i + 1 == n { half } else { 0.0 })))
+                if i > 1 { k.stroke(p, p, half, .None) }
+            }
+        }
+        .Text => {
+            if m.filled {
+                k.rounded(l.span(m.plate()), m.size * l.z * 0.28)
+                s.ink(k, m.ink, m.alpha.to_u32())
+                let t = Mask.over(at)
+                t.write(m.text, a.x, a.y, m.size * l.z)
+                s.ink(t, number_ink(m.ink), m.alpha.to_u32())
+                return
+            }
+            k.write(m.text, a.x, a.y, m.size * l.z)
+        }
+        .Step => {
+            let round = step_radius(m.width) * l.z
+            k.stroke(a, a, round, .None)
+            s.ink(k, m.ink, m.alpha.to_u32())
+            let text = "${m.n}"
+            let size = round * (if text.len() > 1 { 1.0f32 } else { 1.25f32 })
+            let t = Mask.over(at)
+            t.write(text, a.x - text_em(text) * size / 2.0, a.y - size * LINE_EM / 2.0, size)
+            s.ink(t, number_ink(m.ink), m.alpha.to_u32())
+            return
+        }
+        _ => {}
+    }
+    if m.tool == .Highlighter { if s.behind is .Some(c) { s.under(k, base, l, c) } }
+    s.ink(k, m.ink, if m.tool == .Highlighter { GLOW_INK * m.alpha.to_u32() / 255 } else { m.alpha.to_u32() })
+}
+
+/// A detail and the same enlarged, with a line from one to the other.
+priv fn Mark.paint_loupe(m: Mark, mut s: Sheet, safe: Pic, l: Lay, at: Area) {
+    if m.way.len() != 2 { return }
+    let r = std.f32.max(m.width * l.z, 1.0) / 2.0
+    let from = span(m.way[0], m.way[1])
+    let small = l.span(from)
+    let large = l.span(span(m.a, m.b))
+    let k = Mask.over(at)
+    k.stroke(small.mid(), large.mid(), r, .None)
+    // Not over what it is about.
+    for y in std.num.max<i32>(std.f32.round(small.y0).to_i32(), at.y)..std.num.min<i32>(std.f32.round(small.y1).to_i32(), at.b()) {
+        for x in std.num.max<i32>(std.f32.round(small.x0).to_i32(), at.x)..std.num.min<i32>(std.f32.round(small.x1).to_i32(), at.r()) { k.a[(y - at.y).to_u64() * at.w.to_u64() + (x - at.x).to_u64()] = 0 }
+    }
+    k.rounded_ring(small, 4.0 * l.z, r)
+    s.ink(k, m.ink, 255)
+    let round = std.f32.min(large.w(), large.h()) * 0.08
+    paint_image(mut s, safe, from, large, round, 255, at)
+    let q = Mask.over(at)
+    q.rounded_ring(large, round, std.f32.max(r * 1.5, 1.0))
+    s.ink(q, m.ink, 255)
+}
+
+/// The outline of a rectangle, `t` thick, inside `o`.
+priv fn paint_outline(mut s: Sheet, o: Span, t: f32, c: Rgb, strength: u32, at: Area) {
+    // Four sides, so that the empty middle costs nothing. The upright ones reach into the last
+    // row of the others, so that no gap shows there; see-through ones would show twice.
+    let y0 = if strength == 255 { std.f32.floor(o.y0 + t) } else { o.y0 + t }
+    let y1 = if strength == 255 { std.f32.ceil(o.y1 - t) } else { o.y1 - t }
+    let parts = [Span { y1: o.y0 + t, ..o }, Span { y0: o.y1 - t, ..o }, Span { y0, y1, x1: o.x0 + t, ..o }, Span { y0, y1, x0: o.x1 - t, ..o }]
+    let thin = o.w() <= t * 2.0 || o.h() <= t * 2.0
+    for i in 0u64..(if thin { 1u64 } else { 4u64 }) {
+        let part = if thin { o } else { parts[i] }
+        let .Some(here) = part.pixels().overlap(at) else { continue }
+        let side = Mask.over(here)
+        side.block(part)
+        s.ink(side, c, strength)
+    }
+}
+
+/// Hides the part `r` of the picture under blocks of its average colours.
+@overflow(wrap)
+priv fn paint_blur(mut s: Sheet, base: Pic, l: Lay, r: Span, block: f32, at: Area) {
+    let .Some(whole) = r.pixels().overlap(area(0, 0, base.w.to_i32(), base.h.to_i32())) else { return }
+    let b = block.to_i32()
+    // The blocks that can be seen.
+    let p = l.back(dot(at.x.to_f32(), at.y.to_f32()))
+    let q = l.back(dot(at.r().to_f32(), at.b().to_f32()))
+    let cy = std.num.max<i32>((std.f32.floor(p.y).to_i32() - whole.y) / b, 0)
+    while whole.y + cy * b < whole.b() && whole.y + cy * b <= std.f32.ceil(q.y).to_i32() {
+        let cx = std.num.max<i32>((std.f32.floor(p.x).to_i32() - whole.x) / b, 0)
+        while whole.x + cx * b < whole.r() && whole.x + cx * b <= std.f32.ceil(q.x).to_i32() {
+            let one = area(whole.x + cx * b, whole.y + cy * b, b, b).overlap(whole) ?? Area {}
+            cx += 1
+            let c = average_of(base, one)
+            if s.behind is .Some(b) { c = solid(c, b) }
+            let to = l.span(Span { x0: one.x.to_f32(), y0: one.y.to_f32(), x1: one.r().to_f32(), y1: one.b().to_f32() })
+            let x0 = std.num.max<i32>(std.f32.round(to.x0).to_i32(), at.x)
+            let x1 = std.num.min<i32>(std.f32.round(to.x1).to_i32(), at.r())
+            for y in std.num.max<i32>(std.f32.round(to.y0).to_i32(), at.y)..std.num.min<i32>(std.f32.round(to.y1).to_i32(), at.b()) {
+                let i = (y.to_u64() * s.w.to_u64() + std.num.max<i32>(x0, 0).to_u64()) * 4
+                for _ in x0..x1 {
+                    std.bytes.store_u32_le_slice(mut s.px, i, c)
+                    i += 4
+                }
+            }
+        }
+        cy += 1
+    }
+}
+
+/// The average of a part of a picture, as a pixel.
+@overflow(wrap)
+priv fn average_of(p: Pic, a: Area) -> u32 {
+    let sum: [u64; 4] = [0, 0, 0, 0]
+    for y in a.y..a.b() {
+        let i = (y.to_u64() * p.w.to_u64() + a.x.to_u64()) * 4
+        for _ in a.x..a.r() {
+            sum[0] += p.px[i].to_u64()
+            sum[1] += p.px[i + 1].to_u64()
+            sum[2] += p.px[i + 2].to_u64()
+            sum[3] += p.px[i + 3].to_u64()
+            i += 4
+        }
+    }
+    let n = std.num.max<u64>(a.w.to_u64() * a.h.to_u64(), 1)
+    (sum[0] / n).to_u32() | (sum[1] / n).to_u32() << 8 | (sum[2] / n).to_u32() << 16 | (sum[3] / n).to_u32() << 24
+}
+
+/// Paints the marks that show in `clip`: what changes the picture first, then the dark around
+/// spots, then everything that is drawn.
+priv fn paint_all(mut s: Sheet, base: Pic, safe: Pic, art: [Pic], list: [Mark], l: Lay, clip: Area) needs { Win } {
+    for m in list { if m.tool.is_low() { m.paint(mut s, base, safe, art, l, clip) } }
+    paint_spots(mut s, list, l, clip)
+    for m in list { if !m.tool.is_low() { m.paint(mut s, base, safe, art, l, clip) } }
+}
+
+/// The picture after parts of it were pixelated, blurred or erased; none when nothing was.
+priv fn treated(base: Pic, list: [Mark]) -> Option<Pic> needs { Win } {
+    let some = false
+    for m in list { if m.tool.is_low() && !m.hidden { some = true } }
+    if !some { return .None }
+    let s = Sheet { w: base.w, h: base.h, px: base.px.clone() }
+    let all = s.all()
+    for m in list { if m.tool.is_low() { m.paint(mut s, base, base, [], Lay {}, all) } }
+    .Some(Pic { w: s.w, h: s.h, px: std.mem.replace(mut s.px, []) })
+}
+
+/// The finished picture: the part to keep, on its backdrop.
+priv fn flatten(base: Pic, safe: Pic, art: [Pic], list: [Mark], crop: Option<Area>, back: Backdrop) -> Pic needs { Win } {
+    let s = Sheet { w: base.w, h: base.h, px: base.px.clone() }
+    paint_all(mut s, base, safe, art, list, Lay {}, s.all())
+    let out = Pic { w: s.w, h: s.h, px: std.mem.replace(mut s.px, []) }
+    if crop is .Some(c) { if c.overlap(area(0, 0, out.w.to_i32(), out.h.to_i32())) is .Some(r) { out = out.part(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()) } }
+    if back.kind == 0 { return out }
+    let pad = back.pad(out.w.to_f32(), out.h.to_f32()).to_u32()
+    let t = Sheet { w: out.w + pad * 2, h: out.h + pad * 2 }
+    t.px = std.Vec.zeroed_u8(t.w.to_u64() * t.h.to_u64() * 4)
+    for y in 0..out.h { t.px.copy_from_slice(((y + pad).to_u64() * t.w.to_u64() + pad.to_u64()) * 4, out.px, y.to_u64() * out.w.to_u64() * 4, out.w.to_u64() * 4) }
+    paint_matte(mut t, Lay { x: pad.to_f32(), y: pad.to_f32() }, Span { x1: out.w.to_f32(), y1: out.h.to_f32() }, back, .None, t.all())
+    Pic { w: t.w, h: t.h, px: std.mem.replace(mut t.px, []) }
+}
+
+test "marks are where they are clicked" {
+    let line = Mark { tool: .Arrow, a: dot(10.0, 10.0), b: dot(110.0, 10.0) }
+    assert line.hit(dot(60.0, 14.0), 4.0) && !line.hit(dot(60.0, 24.0), 4.0) && line.handles().len() == 2
+    let box = Mark { tool: .Rect, a: dot(10.0, 10.0), b: dot(110.0, 60.0) }
+    assert box.hit(dot(10.0, 30.0), 3.0) && !box.hit(dot(60.0, 35.0), 3.0)
+    box.pull(0, dot(20.0, 25.0))
+    assert span(box.a, box.b) == Span { x0: 20.0, y0: 25.0, x1: 110.0, y1: 60.0 }
+    box.filled = true
+    assert box.hit(dot(60.0, 40.0), 3.0)
+    let round = Mark { tool: .Ellipse, a: dot(0.0, 0.0), b: dot(100.0, 60.0) }
+    assert round.hit(dot(50.0, 0.0), 3.0) && !round.hit(dot(50.0, 30.0), 3.0) && !round.hit(dot(2.0, 2.0), 3.0)
+    let word = Mark { tool: .Text, a: dot(5.0, 5.0), text: "ab\ncd", ems: 1.2, size: 20.0 }
+    assert word.text_box() == Span { x0: 5.0, y0: 5.0, x1: 29.0, y1: 5.0 + 40.0 * LINE_EM }
+    assert Mark { tool: .Line, b: dot(1.0, 1.0) }.is_tiny() && !line.is_tiny()
+}
+
+test "a detail grows and stays in proportion" {
+    let m = Mark { tool: .Loupe, way: [dot(10.0, 10.0), dot(50.0, 30.0)], size: 2.0, a: dot(100.0, 100.0), b: dot(180.0, 140.0) }
+    assert m.handles().len() == 5
+    m.pull(2, dot(220.0, 110.0))
+    assert m.a == dot(100.0, 100.0) && m.b == dot(220.0, 160.0) && m.size == 3.0
+    m.enlarge_to(2.0)
+    assert span(m.a, m.b) == Span { x0: 120.0, y0: 110.0, x1: 200.0, y1: 150.0 }
+    m.pull(4, dot(40.0, 40.0))
+    assert m.way[0] == dot(20.0, 30.0)
+    m.shift(5.0, 0.0)
+    assert m.way[0] == dot(20.0, 30.0) && m.a == dot(125.0, 110.0)
+    // Beside it, or on the other side where there is no room.
+    assert beside(Span { x0: 10.0, y0: 40.0, x1: 50.0, y1: 60.0 }, 2.0, 400.0, 100.0).x0 == 62.0
+    assert beside(Span { x0: 350.0, y0: 40.0, x1: 390.0, y1: 60.0 }, 2.0, 400.0, 100.0).x1 == 338.0
+}
+
+test "an enlarged detail does not show what was hidden" {
+    let p = Pic.blank(200, 100)
+    p.dab(0, 0, 200, 100, rgb(30, 30, 30))
+    p.dab(20, 20, 20, 10, rgb(0, 255, 0))
+    let list = [Mark { tool: .Loupe, ink: WHITE, way: [dot(15.0, 15.0), dot(45.0, 35.0)], size: 3.0, a: dot(80.0, 20.0), b: dot(170.0, 80.0) }, Mark { tool: .Erase, a: dot(18.0, 18.0), b: dot(42.0, 32.0) }]
+    provide { Win } {
+        let safe = treated(p, list) ?? Pic {}
+        let q = flatten(p, safe, [], list, .None, Backdrop {})
+        let green: u32 = 0
+        for i in 0..200 * 100 { if q.px[i * 4 + 1] > 200 && q.px[i * 4] < 90 { green += 1 } }
+        assert green == 0 && flatten(p, p, [], [], .Some(area(0, 0, 100, 50)), Backdrop { kind: 1, room: 10.0 }).w == 110
+    }
+}

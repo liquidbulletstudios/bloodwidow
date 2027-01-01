@@ -1,0 +1,290 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// One capture while it is on the screen: what is selected and what the mouse is doing to it.
+/// Everything is in physical pixels of the desktop.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum Finish { Copy, Edit, Pin, Text, Code, Either, Scroll, Record, Cancel }
+
+/// A side or corner of the selection, by what moves with it: `x` and `y` are -1 (left, top),
+/// 0 or 1 (right, bottom).
+@derive(Copy, Eq)
+pub struct Grip { x: i32 = 0, y: i32 = 0 }
+
+@derive(Copy, Eq)
+pub enum Drag {
+    No
+    Create { anchor: Spot }
+    Move { start: Spot, orig: Area }
+    Resize { grip: Grip, start: Spot, orig: Area }
+}
+
+@derive(Copy)
+pub struct Selecting {
+    bounds: Area = Area {}
+    sel: Option<Area> = .None
+    drag: Drag = .No
+    cursor: Spot = Spot {}
+    /// The window under the pointer; a click selects it.
+    hover: Option<Area> = .None
+    /// The one the button went down on.
+    aimed: Option<Area> = .None
+    /// Selected and waiting for what to do with it.
+    settled: bool = false
+    /// Nothing is asked: letting go of the button does `then`.
+    instant: bool = false
+    then: Finish = .Copy
+    finish: Option<Finish> = .None
+    /// The last click inside the selection, for telling a double click.
+    click_at: u64 = 0
+    click: Spot = Spot {}
+}
+
+pub fn Selecting.dragging(s: Selecting) -> bool { s.drag != .No }
+
+/// Selected, and nothing is moving.
+pub fn Selecting.resting(s: Selecting) -> bool { s.settled && s.drag == .No }
+
+priv fn close(a: i32, b: i32, tol: i32) -> bool { a - b <= tol && b - a <= tol }
+
+/// The side or corner within `tol` pixels of `p`, corners first.
+priv fn grip_at(sel: Area, p: Spot, tol: i32) -> Option<Grip> {
+    let l = close(p.x, sel.x, tol)
+    let r = close(p.x, sel.r() - 1, tol)
+    let t = close(p.y, sel.y, tol)
+    let b = close(p.y, sel.b() - 1, tol)
+    if !sel.grown(tol).has(p) { return .None }
+    let x: i32 = if l { -1 } else if r { 1 } else { 0 }
+    let y: i32 = if t { -1 } else if b { 1 } else { 0 }
+    if x == 0 && y == 0 { .None } else { .Some(Grip { x, y }) }
+}
+
+/// The left button went down at `p`; `now` is in nanoseconds.
+pub fn Selecting.press(mut s: Selecting, p: Spot, tol: i32, now: u64) {
+    if s.settled {
+        if s.sel is .Some(sel) {
+            if grip_at(sel, p, tol) is .Some(grip) {
+                s.drag = .Resize { grip, start: p, orig: sel }
+                return
+            }
+            if sel.has(p) {
+                let double = s.click_at != 0 && now - s.click_at < 400_000_000
+                    && close(s.click.x, p.x, 3) && close(s.click.y, p.y, 3)
+                s.click_at = now
+                s.click = p
+                if double { s.finish = .Some(.Copy) } else { s.drag = .Move { start: p, orig: sel } }
+                return
+            }
+        }
+    }
+    s.click_at = 0
+    // A click beside a selection only takes that back.
+    s.aimed = if s.sel is .None { s.hover } else { .None }
+    s.sel = .None
+    s.settled = false
+    s.drag = .Create { anchor: s.bounds.nearest(p) }
+}
+
+/// The pointer is at `p` now.
+pub fn Selecting.motion(mut s: Selecting, p: Spot) {
+    s.cursor = p
+    match s.drag {
+        .No => {}
+        .Create { anchor } => {
+            let a = area_between(anchor, s.bounds.nearest(p))
+            // A hand that shakes while it clicks doesn't drag.
+            if s.aimed is .Some(_) && a.w < 5 && a.h < 5 { return }
+            s.aimed = .None
+            s.sel = .Some(a)
+        }
+        .Move { start, orig } => s.sel = .Some(orig.moved(p.x - start.x, p.y - start.y).kept_in(s.bounds))
+        .Resize { grip, start, orig } => {
+            let dx = p.x - start.x
+            let dy = p.y - start.y
+            let a = spot(orig.x + (if grip.x < 0 { dx } else { 0 }), orig.y + (if grip.y < 0 { dy } else { 0 }))
+            let b = spot(orig.r() - 1 + (if grip.x > 0 { dx } else { 0 }), orig.b() - 1 + (if grip.y > 0 { dy } else { 0 }))
+            s.sel = .Some(area_between(s.bounds.nearest(a), s.bounds.nearest(b)))
+        }
+    }
+}
+
+/// The left button came up.
+pub fn Selecting.release(mut s: Selecting) {
+    let was = s.drag
+    s.drag = .No
+    if !(was is .Create { .. }) { return }
+    let sel = match s.sel { .Some(a) => a, .None => s.aimed ?? Area {} }
+    s.aimed = .None
+    if sel.w >= 3 && sel.h >= 3 {
+        s.sel = .Some(sel)
+        s.settled = true
+        if s.instant { s.finish = .Some(s.then) }
+    } else {
+        s.sel = .None
+    }
+}
+
+/// Takes back what the mouse is doing.
+pub fn Selecting.cancel_drag(mut s: Selecting) {
+    match s.drag {
+        .Move { orig, .. } => s.sel = .Some(orig)
+        .Resize { orig, .. } => s.sel = .Some(orig)
+        .Create { .. } => s.sel = .None
+        .No => {}
+    }
+    s.aimed = .None
+    s.drag = .No
+}
+
+pub fn Selecting.clear(mut s: Selecting) {
+    s.sel = .None
+    s.settled = false
+    s.drag = .No
+}
+
+pub fn Selecting.select(mut s: Selecting, a: Area) {
+    s.sel = .Some(a)
+    s.settled = true
+    s.drag = .No
+}
+
+/// Moves the selection, or with `resize` its bottom right corner.
+pub fn Selecting.nudge(mut s: Selecting, dx: i32, dy: i32, resize: bool) {
+    let .Some(sel) = s.sel else { return }
+    let a = if resize { area(sel.x, sel.y, std.num.max<i32>(sel.w + dx, 1), std.num.max<i32>(sel.h + dy, 1)) } else { sel.moved(dx, dy) }
+    s.sel = .Some(a.kept_in(s.bounds))
+}
+
+/// Gives it an exact size, from its top left corner as far as there is room.
+pub fn Selecting.resize_to(mut s: Selecting, w: i32, h: i32) {
+    let .Some(sel) = s.sel else { return }
+    let a = area(sel.x, sel.y, std.num.clamp<i32>(w, 1, s.bounds.w), std.num.clamp<i32>(h, 1, s.bounds.h))
+    s.sel = .Some(a.kept_in(s.bounds))
+}
+
+/// The right button: takes back one step.
+pub fn Selecting.back(mut s: Selecting) {
+    if s.dragging() { s.cancel_drag() } else if s.sel is .Some(_) { s.clear() } else { s.finish = .Some(.Cancel) }
+}
+
+/// The pointer's shape at `p`.
+pub fn Selecting.shape(s: Selecting, p: Spot, tol: i32) -> u32 {
+    match s.drag {
+        .Move { .. } => return SIZE_ALL
+        .Create { .. } => return CROSS
+        .Resize { grip, .. } => return grip_shape(grip)
+        .No => {}
+    }
+    if s.settled {
+        if s.sel is .Some(sel) {
+            if grip_at(sel, p, tol) is .Some(g) { return grip_shape(g) }
+            if sel.has(p) { return SIZE_ALL }
+        }
+    }
+    CROSS
+}
+
+priv fn grip_shape(g: Grip) -> u32 {
+    if g.x == 0 { SIZE_NS } else if g.y == 0 { SIZE_WE } else if g.x == g.y { SIZE_NWSE } else { SIZE_NESW }
+}
+
+test "a drag selects both corner pixels and stays on the desktop" {
+    let s = Selecting { bounds: area(-100, 0, 500, 300) }
+    s.press(spot(10, 20), 8, 1)
+    s.motion(spot(30, 25))
+    assert s.sel == .Some(area(10, 20, 21, 6)) && !s.settled
+    s.motion(spot(-900, 900))
+    assert s.sel == .Some(area(-100, 20, 111, 280))
+    s.release()
+    assert s.resting() && s.finish == .None
+}
+
+test "a click selects nothing" {
+    let s = Selecting { bounds: area(0, 0, 500, 300) }
+    s.press(spot(10, 20), 8, 1)
+    s.motion(spot(11, 21))
+    s.release()
+    assert s.sel == .None && !s.settled
+}
+
+/// The part of the frontmost window at `p` that is on the desktop; `list` has the one in front first.
+pub fn window_under(list: [Area], bounds: Area, p: Spot) -> Option<Area> {
+    for a in list { if a.has(p) { return a.overlap(bounds) } }
+    .None
+}
+
+test "a click selects the window in front, and a drag still selects a region" {
+    let b = area(0, 0, 500, 300)
+    let list = [area(50, 50, 100, 80), area(-20, 0, 300, 200)]
+    assert window_under(list, b, spot(60, 60)) == .Some(area(50, 50, 100, 80)) && window_under(list, b, spot(10, 10)) == .Some(area(0, 0, 280, 200))
+    assert window_under(list, b, spot(400, 250)) == .None
+    let s = Selecting { bounds: b, hover: .Some(area(50, 50, 100, 80)) }
+    s.press(spot(60, 60), 8, 1)
+    s.motion(spot(63, 62))
+    assert s.sel == .None && s.dragging()
+    s.release()
+    assert s.resting() && s.sel == .Some(area(50, 50, 100, 80))
+    // Beside the selection: it only goes away.
+    s.press(spot(300, 250), 8, 2_000_000_000)
+    s.release()
+    assert s.sel == .None && !s.settled
+    s.press(spot(60, 60), 8, 3_000_000_000)
+    s.motion(spot(80, 62))
+    assert s.sel == .Some(area(60, 60, 21, 3))
+    // Back to where it began is no click any more.
+    s.motion(spot(60, 60))
+    s.release()
+    assert s.sel == .None
+    s.press(spot(60, 60), 8, 4_000_000_000)
+    s.cancel_drag()
+    s.release()
+    assert s.sel == .None && s.aimed == .None
+}
+
+test "a settled selection moves, resizes by its edges and copies on a double click" {
+    let s = Selecting { bounds: area(0, 0, 500, 300) }
+    s.select(area(100, 100, 200, 100))
+    s.press(spot(200, 150), 8, 1_000_000_000)
+    s.motion(spot(900, 140))
+    assert s.sel == .Some(area(300, 90, 200, 100))
+    s.release()
+    s.press(spot(498, 189), 8, 2_000_000_000)
+    s.motion(spot(488, 179))
+    s.release()
+    assert s.sel == .Some(area(300, 90, 190, 90))
+    // Past the opposite edge it turns over instead of vanishing.
+    s.press(spot(300, 135), 8, 3_000_000_000)
+    s.motion(spot(499, 135))
+    s.release()
+    assert s.sel == .Some(area(489, 90, 11, 90))
+    s.select(area(100, 100, 200, 100))
+    s.press(spot(200, 150), 8, 4_000_000_000)
+    s.release()
+    s.press(spot(201, 151), 8, 4_300_000_000)
+    assert s.finish == .Some(.Copy)
+}
+
+test "keys move and resize, and the right button goes back one step at a time" {
+    let s = Selecting { bounds: area(0, 0, 500, 300) }
+    s.select(area(10, 10, 20, 20))
+    s.nudge(-15, 1, false)
+    assert s.sel == .Some(area(0, 11, 20, 20))
+    s.nudge(-30, 5, true)
+    assert s.sel == .Some(area(0, 11, 1, 25))
+    s.resize_to(9000, 40)
+    assert s.sel == .Some(area(0, 11, 500, 40))
+    s.back()
+    assert s.sel == .None && s.finish == .None
+    s.back()
+    assert s.finish == .Some(.Cancel)
+}
+
+test "the pointer says what a press would do" {
+    let s = Selecting { bounds: area(0, 0, 500, 300) }
+    assert s.shape(spot(5, 5), 8) == CROSS
+    s.select(area(100, 100, 200, 100))
+    assert s.shape(spot(100, 100), 8) == SIZE_NWSE && s.shape(spot(299, 100), 8) == SIZE_NESW
+    assert s.shape(spot(200, 104), 8) == SIZE_NS && s.shape(spot(295, 150), 8) == SIZE_WE
+    assert s.shape(spot(200, 150), 8) == SIZE_ALL && s.shape(spot(90, 150), 8) == CROSS
+}

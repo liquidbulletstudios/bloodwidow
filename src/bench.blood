@@ -1,0 +1,472 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// `--bench`: how long a capture takes to open on this PC, with the capture window the program
+/// really uses. The window is cloaked: Windows composes it but never shows it, and without its word
+/// for that nothing is timed. It lets the mouse through and never takes the keyboard. The pictures
+/// stay in memory and are dropped.
+namespace bloodwidow
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+/// Compares what Windows composed for the window with the pixels that were captured: how many of
+/// the sampled pixels are within 2 steps of (share * captured), in thousandths.
+priv fn matching(f: Freezer, i: u64, window: u64, share: f32, hole: Area) -> str needs { Sys } {
+    let s = f.screens[i]
+    if !(s.copying is .Here) || s.format != BGRA { return "no pixels" }
+    let w = f.bounds.w
+    let h = f.bounds.h
+    let screen = Win.get_dc(0)
+    let dc = Win.create_dc(screen)
+    let bits: u64 = 0
+    let bmp = Win.dib_section(dc, BmpHeader { width: w, height: -h }, 0, mut bits, 0, 0)
+    let old = Win.select(dc, bmp)
+    let ok = Win.print_window(window, dc, 2)
+    let _ = Win.gdi_flush()
+    let same: i64 = 0
+    let all: i64 = 0
+    let lit: i64 = 0
+    let shown: i64 = 0
+    if ok != 0 {
+        let y: i32 = 3
+        while y < s.rect.h {
+            let x: i32 = 5
+            while x < s.rect.w {
+                let at = ((y + s.rect.y - f.bounds.y).to_u64() * w.to_u64() + (x + s.rect.x - f.bounds.x).to_u64()) * 4
+                let a = std.ffi.Ptr.from_raw<u32>(bits + at).read()
+                let b = std.ffi.Ptr.from_raw<u32>(s.map.data + y.to_u64() * s.map.row.to_u64() + x.to_u64() * 4).read()
+                let k: f32 = if hole.has(spot(x + s.rect.x, y + s.rect.y)) { 1.0 } else { share }
+                let good = true
+                for c in 0u32..3u32 {
+                    let p = ((a >> (c * 8)) & 255).to_f32()
+                    let q = ((b >> (c * 8)) & 255).to_f32() * k
+                    if p - q > 2.0 || q - p > 2.0 { good = false }
+                }
+                all += 1
+                if good { same += 1 }
+                if b & 0xffffff != 0 { lit += 1 }
+                if a & 0xffffff != 0 { shown += 1 }
+                x += 61
+            }
+            y += 37
+        }
+    }
+    let _ = Win.select(dc, old)
+    let _ = Win.delete_object(bmp)
+    let _ = Win.delete_dc(dc)
+    let _ = Win.release_dc(0, screen)
+    if all == 0 { "nothing read" } else { "${same * 1000 / all} (lit ${lit * 1000 / all}, shown ${shown * 1000 / all})" }
+}
+
+priv fn bench(rounds: u64, only: u64, kinds: u64, how: u64) -> u8 needs { Sys, ui.WindowHost, std.sys.Stdio } {
+    let _ = Win.dpi_context(-4)
+    let t0 = std.perf.now_ns()
+    let f = Freezer.open()
+    if only > 0 && only <= f.screens.len() {
+        // As if this display were the only one: how long one of its size takes.
+        if only != 1 {
+            let first = std.mem.replace(mut f.screens[0], Screen { rect: Area {}, name: [0u16; 32], card: 0, output: 0 })
+            let wanted = std.mem.replace(mut f.screens[only - 1], move first)
+            f.screens[0] = move wanted
+        }
+        while f.screens.len() > 1 {
+            let s = try { f.screens.pop()? } catch { _ => break }
+            s.empty()
+            com_drop(mut s.duplication)
+            com_drop(mut s.output)
+            com_drop(mut s.visual)
+        }
+        f.bounds = f.screens[0].rect
+    }
+    let t1 = std.perf.now_ns()
+    let s = Settings {}
+    let .Some(o) = Overlay.open(mut f, Look.new(false, s.colours, false), false, true) else {
+        say("Windows did not hide the window, so nothing was timed.")
+        return 3
+    }
+    let t2 = std.perf.now_ns()
+    // 1: the window waits hidden, as it did before; otherwise shown and cloaked, and what is timed
+    // is a window of the same size that nobody sees being uncloaked.
+    // 4: the window is uncloaked after the pictures are in, not beside that.
+    if how & 4 != 0 { o.beside = false }
+    // 8: "Faster freeze".
+    if how & 8 != 0 {
+        // 0x10: once through the ordinary way first, as when the program starts or the setting is
+        // turned on later: the layers then have memory to give back.
+        if how & 0x10 != 0 { o.warm(mut f) }
+        f.swift = true
+        f.prime()
+    }
+    if how & 1 != 0 {
+        o.disarm()
+        o.arms = false
+    } else {
+        o.twin = Proc.twin(f.bounds.x, f.bounds.y, f.bounds.w, f.bounds.h)
+        say("the stand-in window is there: ${o.twin != 0}")
+    }
+    o.warm(mut f)
+    say("${f.screens.len()} displays ready in ${ms(t0, t1)}, capture window ${ms(t1, t2)}, once through ${ms(t2, std.perf.now_ns())}")
+    for s in f.screens { say("  ${from_wide(s.name)} ${s.rect.w} x ${s.rect.h} at ${s.rect.x}, ${s.rect.y}, scale ${s.scale}, connected ${s.duplication != 0}, white ${s.white}, in the kept buffer ${s.chained}") }
+    for kind in 0u64..10u64 {
+        // Only some of them, if asked: bit 0 for the first and so on.
+        if kinds != 0 && (kinds >> kind) & 1 == 0 { continue }
+        say(match kind { 0 => "One after the other:", 1 => "After a rest (nothing kept):", 2 => "After the displays were connected afresh:", 3 => "While a picture is held, as with a game or a film on every display:", 4 => "After being left alone for a while (what a capture needs stays in the RAM):", 5 => "After a long quiet (nothing in the RAM):", 6 => "After a long quiet, with the keys before the shortcut seen 60 ms earlier:", 7 => "While a picture is held, with the keys before the shortcut seen 60 ms earlier:", 8 => "After a long quiet, with any other key pressed 60 ms earlier:", _ => "After a long quiet, always ready (as the program comes):" })
+        if kind == 2 {
+            let a = std.perf.now_ns()
+            f.reopen()
+            o.fit(f)
+            let on = f.attach(o.pane.window)
+            // The program does this with its next turn.
+            f.prime()
+            o.clean()
+            o.warm(mut f)
+            say("  connected in ${ms(a, std.perf.now_ns())}, layer $on")
+        }
+        for round in 0..rounds {
+            if kind == 1 {
+                f.rest()
+                o.stir(mut f)
+            }
+            if kind == 3 || kind == 7 { f.hold() }
+            o.heed(f.shy())
+            if (kind >= 4 && kind <= 6) || kind >= 8 {
+                // In the order the program does it.
+                f.rest()
+                f.shrink()
+                std.mem.trim_heap()
+                let _ = Win.doze()
+                let _ = Win.trim(Win.me(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0)
+                if kind == 4 {
+                    o.rehearse(mut f)
+                    o.stir(mut f)
+                }
+                // The layers' spare memory goes, as the program has it go at rest.
+                if (kind == 4 || kind == 9) && f.spare() {
+                    let a = std.perf.now_ns()
+                    let done = f.repool()
+                    o.stir(mut f)
+                    f.settle()
+                    f.shrink()
+                    say("  layer device made anew in ${ms(a, std.perf.now_ns())}: $done")
+                }
+                if kind == 9 { o.stir(mut f) }
+            }
+            Win.sleep(120)
+            Win.rouse()
+            if kind == 8 {
+                let a = std.perf.now_ns()
+                o.stir(mut f)
+                say("  stirred in ${ms(a, std.perf.now_ns())}")
+                Win.sleep(60)
+                // The program dozes off again six seconds later, and wakes for the shortcut.
+                std.mem.trim_heap()
+                let _ = Win.doze()
+                Win.rouse()
+            }
+            if kind == 6 || kind == 7 {
+                let a = std.perf.now_ns()
+                o.expect(mut f)
+                say("  ready after ${ms(a, std.perf.now_ns())}")
+                Win.sleep(60)
+            }
+            if !time_one(mut o, mut f, s, round < 2) {
+                say("The window was not hidden any more, so the timing stopped.")
+                o.pane.close()
+                return 3
+            }
+        }
+    }
+    o.pane.close()
+    f.close()
+    0
+}
+
+/// One capture. False when the window would have been seen.
+priv fn time_one(mut o: Overlay, mut f: Freezer, s: Settings, compare: bool) -> bool needs { Sys, ui.WindowHost, std.sys.Stdio } {
+    let a = std.perf.now_ns()
+    let ok = o.begin(mut f, s)
+    let b = std.perf.now_ns()
+    if !cloaked(o.pane.window) {
+        let _ = o.end(mut f, .None)
+        return false
+    }
+    let up = o.stage.opened
+    let how = ""
+    for s in f.screens { how.push(if s.lost != 0 { " lost ${s.lost}" } else if s.frame == 0 && s.current { " ok" } else { " ?" }) }
+    if f.compositor != 0 { let _ = Com.com0(vt(f.compositor, 4), f.compositor) }
+    let c = std.perf.now_ns()
+    while o.waiting && std.perf.now_ns() < a + 1_000_000_000 {
+        let _ = o.hear(0)
+        let _ = o.show(mut f)
+        Win.sleep(0)
+    }
+    let d = std.perf.now_ns()
+    let same = ""
+    if compare {
+        let _ = Win.dwm_flush()
+        let _ = Win.dwm_flush()
+        for i in 0..f.screens.len() { same.push("; ${matching(f, i, o.pane.window, 1.0 - o.stage.k.p.shade.to_f32() / 255.0, Area {})}") }
+    }
+    let e = std.perf.now_ns()
+    let p = o.close(mut f, .Some(area(f.bounds.x + 400, f.bounds.y + 300, 1920, 1080)))
+    let g = std.perf.now_ns()
+    o.tidy(mut f)
+    for sc in f.screens { say("    ${sc.rect.w} wide: picture handed over in ${sc.took / 1000} us") }
+    say("    closing: hidden ${ms(e, o.closed)}, cut out ${ms(o.closed, o.cut_at)}, let go ${ms(o.cut_at, o.thawed_at)}; after the picture was handed on: emptied ${ms(g, o.cleaned_at)}, waiting again ${ms(o.cleaned_at, o.armed_at)}")
+    if f.chain != 0 {
+        say("    kept buffer: copies ${Proc.chain_took(f.chain, 0)} us, present ${Proc.chain_took(f.chain, 1)} us")
+        Proc.chain_timed(f.chain)
+    }
+    say("    steps: given back ${ms(a, f.steps[0])}, TAKEN ${ms(a, f.taken)}, frozen ${ms(f.steps[0], f.steps[1])}, cards told ${ms(f.steps[1], f.steps[2])}, layer told ${ms(f.steps[2], f.steps[3])}, to the window ${ms(f.steps[3], o.frozen)}, window shown ${ms(o.frozen, up)} (had to pass others ${o.passed})")
+    say("  UP AFTER ${ms(a, up)} (ok $ok; frozen ${ms(a, o.frozen)};$how), ready for more ${ms(a, b)}, composed ${ms(a, c)}, pixels ${ms(a, d)}, closed and cut out in ${ms(e, g)} (${(p ?? Pic {}).w})$same")
+    true
+}
+
+/// How much memory the program has now, as Windows counts it.
+priv fn memory_now(f: Freezer) -> str needs { Sys } {
+    let m = MemoryUse {}
+    let _ = Win.memory_of(Win.me(), mut m, 80)
+    let card = CardUse {}
+    if f.cards.len() > 0 {
+        let a = com_as(f.cards[0].adapter, guid(0x645967a4, 0x1392, 0x4310, 0xa7988053ce3e93fd))
+        if a != 0 {
+            let _ = Com.com_card_use(vt(a, 14), a, 0, 0, mut card)
+            com_drop(mut a)
+        }
+    }
+    "${m.private / 1_048_576} MB of its own, ${m.now / 1_048_576} MB in use, ${card.now / 1_048_576} MB on the card"
+}
+
+/// `--memory`: what each part of the program takes, with the capture window cloaked as for `--bench`.
+/// With a number it stays that many seconds, to be looked at from outside.
+priv fn weigh(stay: u64) -> u8 needs { Sys, ui.WindowHost, std.sys.Stdio } {
+    let _ = Win.dpi_context(-4)
+    say("nothing yet: ${memory_now(Freezer {})}")
+    let f = Freezer.open()
+    say("connected to ${f.screens.len()} displays: ${memory_now(f)}")
+    let s = Settings {}
+    let k = Look.new(false, s.colours, false)
+    let .Some(o) = Overlay.open(mut f, k, false, true) else { return 3 }
+    say("capture window: ${memory_now(f)}")
+    o.warm(mut f)
+    say("once through: ${memory_now(f)}")
+    f.rest()
+    say("at rest: ${memory_now(f)}")
+    let _ = o.begin(mut f, s)
+    say("capturing: ${memory_now(f)}")
+    Win.sleep(200)
+    let _ = o.hear(0)
+    let _ = o.show(mut f)
+    say("capturing, tools drawn: ${memory_now(f)}")
+    let _ = o.end(mut f, .None)
+    say("closed: ${memory_now(f)}")
+    f.rest()
+    Win.sleep(500)
+    std.mem.trim_heap()
+    say("at rest again: ${memory_now(f)}")
+    // Captures in a row, as when somebody takes several: what each step adds and gives back.
+    for n in 0u32..3u32 {
+        let t0 = std.perf.now_ns()
+        let _ = o.begin(mut f, s)
+        say("capture ${n + 1} frozen after ${ms(t0, o.frozen)}, up after ${ms(t0, o.stage.opened)}: ${memory_now(f)}")
+        Win.sleep(100)
+        let _ = o.hear(0)
+        let _ = o.show(mut f)
+        say("  tools drawn: ${memory_now(f)}")
+        o.settle(mut f, 3_000_000_000)
+        let p = f.cut(area(f.bounds.x + 10, f.bounds.y + 10, 3330, 1710))
+        let _ = o.end(mut f, .None)
+        say("  closed: ${memory_now(f)}")
+        Win.sleep(400)
+        say("  0.4 s later: ${memory_now(f)}")
+    }
+    f.rest()
+    Win.sleep(500)
+    std.mem.trim_heap()
+    say("at rest after them: ${memory_now(f)}")
+    // What each part keeps on the card, one after the other.
+    for i in 0..f.screens.len() {
+        com_drop(mut f.screens[i].duplication)
+        say("  display ${i} let go of, nothing else: ${memory_now(f)}")
+    }
+    f.shrink()
+    Win.sleep(200)
+    say("displays let go of: ${memory_now(f)}")
+    for i in 0..f.screens.len() { f.screens[i].connect(f.cards[f.screens[i].card]) }
+    say("and connected again: ${memory_now(f)}")
+    let _ = Win.trim(Win.me(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0)
+    say("after trimming: ${memory_now(f)}")
+    o.rehearse(mut f)
+    o.stir(mut f)
+    say("what a capture runs through fetched again: ${memory_now(f)}")
+    Win.sleep(300)
+    say("0.3 s later: ${memory_now(f)}")
+    Win.sleep((stay * 1000).to_u32())
+    o.pane.slim()
+    Win.sleep(200)
+    say("capture window slimmed: ${memory_now(f)}")
+    o.pane.close()
+    Win.sleep(300)
+    say("capture window closed: ${memory_now(f)}")
+    for i in 0..f.screens.len() { com_drop(mut f.screens[i].duplication) }
+    f.shrink()
+    Win.sleep(200)
+    say("and the displays let go of: ${memory_now(f)}")
+    f.close()
+    0
+}
+
+/// `--watch SECONDS`: how the connections are looked after on this PC, without any window.
+/// What it costs the PC to stay connected to the displays for `secs` seconds: with a picture of
+/// each held back (`how` 1), with none held and none taken (0), or taking each one (2).
+priv fn cost(secs: u64, how: u64) -> u8 needs { Sys, std.sys.Stdio } {
+    let _ = Win.dpi_context(-4)
+    let f = Freezer.open()
+    Win.sleep(300)
+    let _ = f.tally(0)
+    if how >= 10 {
+        // In turns, in one go: held, then free, `how` times over.
+        for r in 0..how {
+            f.hold()
+            say("held")
+            Win.sleep((secs * 1000).to_u32())
+            let _ = f.tally(40)
+            say("free")
+            Win.sleep((secs * 1000).to_u32())
+        }
+        say("end")
+        f.close()
+        return 0
+    }
+    if how == 1 { f.hold() }
+    let t0 = std.perf.now_ns()
+    let taken: u64 = 0
+    if how == 2 {
+        while std.perf.now_ns() < t0 + secs * 1_000_000_000 {
+            let _ = f.tally(8)
+            taken += 1
+        }
+    } else {
+        Win.sleep((secs * 1000).to_u32())
+    }
+    let span = std.perf.now_ns() - t0
+    let n = f.tally(if how == 1 { 40 } else { 0 })
+    let line = "${if how == 1 { "held" } else if how == 2 { "each taken" } else { "free" }} for ${span / 1_000_000} ms:"
+    for i in 0..n.len() { line.push(" ${from_wide(f.screens[i].name)} showed ${n[i]} pictures;") }
+    if how == 2 { line.push(" $taken rounds") }
+    say(line)
+    f.close()
+    0
+}
+
+priv fn watch(secs: u64) -> u8 needs { Sys, std.sys.Stdio } {
+    let _ = Win.dpi_context(-4)
+    let t0 = std.perf.now_ns()
+    let f = Freezer.open()
+    let was = ""
+    let looks: u64 = 0
+    while std.perf.now_ns() < t0 + secs * 1_000_000_000 {
+        let now = std.perf.now_ns()
+        let next = f.mind(now)
+        looks += 1
+        let is = ""
+        for s in f.screens { is.push(" ${from_wide(s.name)} at ${1_000_000_000 / s.refresh} Hz ${if s.held { "held" } else if s.asked { "asked" } else { "ready" }};") }
+        if is != was { say("${(now - t0) / 1_000_000} ms:$is") }
+        was = is
+        let later = std.perf.now_ns()
+        if next > later { Win.sleep(((next - later) / 1_000_000 + 1).to_u32()) }
+    }
+    say("$looks looks")
+    f.close()
+    0
+}
+
+/// `--ride N`: how long Windows' pointer takes to get a new magnifier (see ride.blood), N times at
+/// each scale, and whether anything of the old ones stays behind. Nothing of it is shown.
+priv fn time_riding(n: u64) -> u8 needs { Sys, ui.WindowHost, std.sys.Stdio } {
+    let k = Look.new(false, Colours {}, false)
+    // As in the program, where other windows are there already.
+    let t = std.perf.now_ns()
+    let .Some(other) = Pane.open<StageMsg>(64.0, 64.0, "other", false, .Headless { scale: .Scale1x }) else { return 1 }
+    let t1 = std.perf.now_ns()
+    let _ = load_fonts(mut other.sh)
+    say("another window in ${ms(t, t1)}, its fonts in ${ms(t1, std.perf.now_ns())}")
+    for z in [1.0f32, 1.5, 2.0] {
+        let r = Rider.new()
+        let l = Lens {}
+        l.shape(std.f32.round(9.0 * z).to_i32(), false)
+        let cells = std.Vec.filled(225, BLACK)
+        let .Some(si) = r.shape_of(CROSS, std.f32.round(32.0 * z).to_u32()) else {
+            say("Windows doesn't say what its pointer looks like")
+            return 1
+        }
+        r.under = std.Vec.zeroed_u8((r.shapes[si].w * r.shapes[si].h * 4).to_u64())
+        let before = Proc.pointer_count()
+        let times: Vec<u64> = []
+        for i in 0..n {
+            for j in 0u64..225u64 { cells[j] = rgb(((i * 7 + j * 3) % 256).to_u8(), ((i * 5 + j) % 256).to_u8(), ((i + j * 11) % 256).to_u8()) }
+            l.paint(cells, k.p.selection)
+            let a = std.perf.now_ns()
+            let made = r.make(k, z, l, LensView { pic: lens_image(), inner: l.side.to_f32(), c: cells[112], same: false, at: spot(i.to_i32(), 500) }, (i % 2 == 1, i % 4 >= 2), si)
+            let took = std.perf.now_ns() - a
+            if made == 0 {
+                say("no pointer at scale $z")
+                return 1
+            }
+            r.keep(made, CROSS, i)
+            if i == 0 || i == n - 1 { say("  ${if i == 0 { "the first" } else { "a later one" }}: window ${ms(0, r.took[0])}, drawn ${ms(0, r.took[1])}, read back ${ms(0, r.took[2])}, made by Windows ${ms(0, r.took[3])}") }
+            // In order, the smallest first.
+            let at = times.len()
+            times.push(took)
+            while at > 0 && times[at - 1] > took {
+                times[at] = times[at - 1]
+                at -= 1
+            }
+            times[at] = took
+        }
+        r.keep(0, 0, 0)
+        let after = Proc.pointer_count()
+        say("scale $z: a pointer of ${r.w} x ${r.h} in ${ms(0, times[n / 2])} (19 of 20 within ${ms(0, times[n * 19 / 20])}, the slowest ${ms(0, times[n - 1])}); of Windows' things ${before & 0xffff} and ${before >> 16} before, ${after & 0xffff} and ${after >> 16} after")
+        r.pane.close()
+    }
+    0
+}
+
+/// `--pack FILE`: how long a picture takes to become a PNG, and how large it gets.
+priv fn time_packing(path: str) -> u8 needs { Proc, std.sys.Fs, std.sys.Stdio } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return 1 }
+    let a = std.perf.now_ns()
+    let p = Pic.from_file(bytes) ?? Pic {}
+    say("${p.w} x ${p.h}, read in ${ms(a, std.perf.now_ns())}")
+    for _ in 0u32..3u32 {
+        let b = std.perf.now_ns()
+        let n = p.to_png()
+        let c = std.perf.now_ns()
+        let q = Pic.from_file(n) ?? Pic {}
+        say("packed in ${ms(b, c)}: ${n.len() / 1024} KB, ${if q.px == p.px { "the same picture" } else { "NOT THE SAME" }}")
+    }
+    // As after a capture: the PNG and the small copy, from the pixels where they lie.
+    for _ in 0u32..3u32 {
+        let small = p.within(480, 300)
+        let s = Shot.new(p.clone())
+        let b = std.perf.now_ns()
+        s.pack()
+        let c = std.perf.now_ns()
+        let got = s.with({ mut k => (k.png.len(), k.thumb.px == small.px, k.pic.px.len() > 0 && k.reading == 0) }) ?? (0u64, false, false)
+        let q = Pic.from_file(s.png()) ?? Pic {}
+        say("kept in ${ms(b, c)}: ${got.0 / 1024} KB, ${if q.px == p.px && got.1 && got.2 { "the same picture and small copy" } else { "NOT THE SAME" }}")
+        s.drop()
+    }
+    0
+}
+
+/// `--read text|codes FILE…`: what is in these pictures.
+priv fn time_reading(args: [str]) -> u8 needs { Win, Proc, std.sys.Fs, std.sys.Stdio } {
+    for i in 2..args.len() {
+        let bytes = try { std.sys.Fs.read(args[i])? } catch { _ => return 1 }
+        let p = Pic.from_file(bytes) ?? Pic {}
+        let a = std.perf.now_ns()
+        let f = read_out(p, if args[1] == "text" { .Text } else { .Codes })
+        say("== ${args[i]} ${p.w} x ${p.h} in ${ms(a, std.perf.now_ns())}: ${if f.why.len() > 0 { "NOTHING: ${f.why}" } else { f.text }}${if f.link.len() > 0 { " [link]" } else { "" }}")
+    }
+    0
+}

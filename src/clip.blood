@@ -1,0 +1,226 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The clipboard. A picture is offered as a bitmap at once and as a PNG to whoever asks for it.
+namespace bloodwidow
+
+priv const CF_DIB: u32 = 8
+priv const CF_TEXT: u32 = 13
+priv const CF_DIBV5: u32 = 17
+/// Bytes in front of the pixels of a `CF_DIBV5` bitmap.
+priv const V5: u64 = 124
+
+/// Opens the clipboard; another program may have it for a moment.
+priv fn open_clipboard(h: Host) -> bool needs { Sys } {
+    for _ in 0u32..20u32 {
+        if Proc.clip_open(h.hwnd) != 0 { return true }
+        Proc.nap(5)
+    }
+    false
+}
+
+/// The head of a bitmap of this size with blue, green, red and alpha bytes, rows from the bottom.
+priv fn v5_head(w: u32, h: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for n in [124u32, w, h, 32 << 16 | 1, 3, w * h * 4, 0, 0, 0, 0, 0xFF0000, 0xFF00, 0xFF, 0xFF000000, 0x73524742] { b.push_u32_le(n) }
+    // No colour space of its own; meant for pictures.
+    while b.len() < 108 { b.push(0) }
+    b.push_u32_le(4)
+    while b.len() < V5 { b.push(0) }
+    b
+}
+
+/// Puts a picture on the clipboard. The clipboard holds on to it until something else is copied.
+pub fn Host.copy_pic(h: Host, s: Shot) -> bool needs { Sys } {
+    if h.mute { return true }
+    let mem = s.with({ mut k => bitmap_memory(k.pic) }) ?? 0
+    if mem == 0 {
+        // The pixels are gone already; the PNG has them.
+        let p = s.pic()
+        mem = bitmap_memory(p)
+    }
+    if mem == 0 { return false }
+    if !open_clipboard(h) {
+        let _ = Proc.global_free(mem)
+        return false
+    }
+    // This lets go of the picture copied before (see WM_DESTROYCLIPBOARD).
+    let _ = Win.clip_empty()
+    let ok = Proc.clip_set(CF_DIBV5, mem) != 0
+    if ok {
+        let held = s.hold()
+        let format = std.hot.try_with_box_mut<Inbox, u32>(h.inbox, { mut b =>
+            b.shot = held
+            b.png_format
+        }) ?? 0
+        let _ = Proc.clip_set(format, 0)
+    } else {
+        let _ = Proc.global_free(mem)
+    }
+    let _ = Proc.clip_close()
+    ok
+}
+
+/// Puts a file on the clipboard, as copying it in a folder does.
+pub fn Host.copy_file(h: Host, path: str) -> bool needs { Sys } {
+    if h.mute { return true }
+    let b: Vec<u8> = []
+    // Where the names begin, no place, and that they are wide.
+    for n in [20u32, 0, 0, 0, 1] { b.push_u32_le(n) }
+    for c in wide(path) {
+        b.push((c & 255).to_u8())
+        b.push((c >> 8).to_u8())
+    }
+    // The list ends with an empty name.
+    b.push(0)
+    b.push(0)
+    let mem = Proc.global_alloc(2, b.len())
+    if mem == 0 { return false }
+    let to = Proc.global_lock(mem)
+    if to == 0 { return false }
+    let _ = Proc.copy_out(to, b, b.len())
+    let _ = Proc.global_unlock(mem)
+    let ok = false
+    if open_clipboard(h) {
+        let _ = Win.clip_empty()
+        ok = Proc.clip_set(15, mem) != 0
+        let _ = Proc.clip_close()
+    }
+    if !ok { let _ = Proc.global_free(mem) }
+    ok
+}
+
+/// The picture as memory for the clipboard, or 0.
+priv fn bitmap_memory(p: Pic) -> u64 needs { Proc } {
+    let line = p.w.to_u64() * 4
+    let rows = p.h.to_u64()
+    if line * rows == 0 { return 0 }
+    let mem = Proc.global_alloc(2, V5 + line * rows)
+    if mem == 0 { return 0 }
+    let to = Proc.global_lock(mem)
+    if to == 0 { return 0 }
+    let head = v5_head(p.w, p.h)
+    let _ = Proc.copy_out(to, head, V5)
+    for y in 0..rows { let _ = Proc.copy_out(to + V5 + (rows - 1 - y) * line, p.px[y * line..(y + 1) * line], line) }
+    let _ = Proc.global_unlock(mem)
+    mem
+}
+
+pub fn Host.copy_text(h: Host, text: str) -> bool needs { Sys } {
+    if h.mute { return true }
+    let bytes: Vec<u8> = []
+    for u in wide(text) {
+        bytes.push((u & 255).to_u8())
+        bytes.push((u >> 8).to_u8())
+    }
+    let mem = to_global(bytes)
+    if mem == 0 { return false }
+    if !open_clipboard(h) {
+        let _ = Proc.global_free(mem)
+        return false
+    }
+    let _ = Win.clip_empty()
+    let ok = Proc.clip_set(CF_TEXT, mem) != 0
+    if !ok { let _ = Proc.global_free(mem) }
+    let _ = Proc.clip_close()
+    ok
+}
+
+/// The text on the clipboard, or "".
+pub fn Host.paste_text(h: Host) -> str needs { Sys } {
+    if h.mute || !open_clipboard(h) { return "" }
+    let bytes: Vec<u8> = if Win.clip_has(CF_TEXT) != 0 { clip_bytes(CF_TEXT) } else { [] }
+    let _ = Proc.clip_close()
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        units.push(bytes[i].to_u16() | bytes[i + 1].to_u16() << 8)
+        i += 2
+    }
+    from_wide(units)
+}
+
+/// The picture on the clipboard, if there is one.
+pub fn Host.paste(h: Host) -> Option<Pic> needs { Sys } {
+    if h.mute || !open_clipboard(h) { return .None }
+    let png = std.hot.try_with_box_mut<Inbox, u32>(h.inbox, { mut b => b.png_format }) ?? 0
+    let got: Option<Pic> = .None
+    if Win.clip_has(png) != 0 { got = Pic.from_file(clip_bytes(png)) }
+    if got is .None && Win.clip_has(CF_DIBV5) != 0 { got = from_bitmap(clip_bytes(CF_DIBV5)) }
+    if got is .None && Win.clip_has(CF_DIB) != 0 { got = from_bitmap(clip_bytes(CF_DIB)) }
+    let _ = Proc.clip_close()
+    got
+}
+
+priv fn clip_bytes(format: u32) -> Vec<u8> needs { Sys } {
+    let mem = Win.clip_get(format)
+    if mem == 0 { return [] }
+    let n = Proc.global_size(mem)
+    let from = Proc.global_lock(mem)
+    if from == 0 || n == 0 || n > 1 << 30 { return [] }
+    let out = std.Vec.zeroed_u8(n)
+    let _ = Proc.copy_bytes(mut out, from, n)
+    let _ = Proc.global_unlock(mem)
+    out
+}
+
+/// A bitmap as it lies on the clipboard, as a picture. The usual ones (32 bits, blue first) are
+/// read here, with their transparency; Windows converts the rest.
+priv fn from_bitmap(b: [u8]) -> Option<Pic> needs { Sys } {
+    if b.len() < 40 { return .None }
+    let head = u32_at(b, 0).to_u64()
+    let w = u32_at(b, 4).to_i32()
+    let tall = u32_at(b, 8).to_i32()
+    let bits = u32_at(b, 12) >> 16
+    let how = u32_at(b, 16)
+    let h = if tall < 0 { -tall } else { tall }
+    if w <= 0 || h <= 0 || w > 32767 || h > 32767 || head < 40 || head > 200 { return .None }
+    // Three colour masks follow a short head when it says so, then the colour table.
+    let masks: u64 = if head == 40 && how == 3 { 12 } else if head == 40 && how == 6 { 16 } else { 0 }
+    let used = u32_at(b, 32).to_u64()
+    let table: u64 = if bits <= 8 { (if used == 0 { 1u64 << bits } else { used }) * 4 } else { used * 4 }
+    let at = head + masks + table
+    let line = w.to_u64() * 4
+    let red: u32 = if b.len() >= 44 { u32_at(b, 40) } else { 0 }
+    if bits == 32 && (how == 0 || (how == 3 && red == 0xFF0000)) && at + line * h.to_u64() <= b.len() {
+        let p = Pic.blank(w.to_u32(), h.to_u32())
+        let any: u8 = 0
+        for y in 0..h.to_u64() {
+            let from = if tall < 0 { y } else { h.to_u64() - 1 - y }
+            p.px.copy_from_slice(y * line, b, at + from * line, line)
+        }
+        let i: u64 = 3
+        while i < p.px.len() {
+            any |= p.px[i]
+            i += 4
+        }
+        // Many programs leave the fourth byte at 0 and mean "not transparent".
+        if any == 0 { opaque(mut p.px) }
+        return .Some(p)
+    }
+    if at >= b.len() { return .None }
+    let lasting = Win.heap_alloc(Win.heap(), 0, b.len())
+    if lasting == 0 { return .None }
+    let _ = Win.memcpy_out(lasting, b, b.len())
+    let screen = Win.get_dc(0)
+    let dc = Win.create_dc(screen)
+    let mem: u64 = 0
+    let bmp = Win.dib_section(dc, BmpHeader { width: w, height: -h }, 0, mut mem, 0, 0)
+    let got: Option<Pic> = .None
+    if bmp != 0 {
+        let old = Win.select(dc, bmp)
+        let n = Win.stretch_bits(dc, 0, 0, w, h, 0, 0, w, h, lasting + at, lasting, 0, 0x00CC0020)
+        let _ = Win.gdi_flush()
+        if n > 0 {
+            let p = Pic.blank(w.to_u32(), h.to_u32())
+            let _ = Win.memcpy_in(mut p.px, mem, line * h.to_u64())
+            opaque(mut p.px)
+            got = .Some(p)
+        }
+        let _ = Win.select(dc, old)
+        let _ = Win.delete_object(bmp)
+    }
+    let _ = Win.delete_dc(dc)
+    let _ = Win.release_dc(0, screen)
+    let _ = Win.heap_free(Win.heap(), 0, lasting)
+    got
+}

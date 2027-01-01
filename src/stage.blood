@@ -1,0 +1,497 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The capture screen as it is drawn: everything is dim but the selection, with what helps to
+/// make it: guide lines, a magnifier, the size, and a bar that asks what to do with it.
+namespace bloodwidow
+
+pub enum StageMsg {
+    Do { what: Finish }
+    Wide { text: str }
+    Tall { text: str }
+    /// Enter or Esc while one of the size fields has the keyboard.
+    Enter
+    Escape
+}
+
+pub struct Stage {
+    k: Look
+    bounds: Area = Area {}
+    screens: Vec<Area> = []
+    /// Each display's scale, against the window's.
+    scales: Vec<f32> = []
+    /// Pictures of displays the layer under the window can't show; none for the others.
+    flats: Vec<ui.ImageId> = []
+    /// One pixel of the screen in points of the window.
+    px: f32 = 1.0
+    sel: Selecting = Selecting {}
+    /// Where windows are, the one in front first.
+    windows: Vec<Area> = []
+    guides: bool = true
+    magnifier: bool = true
+    /// The magnifier's picture, how large it is, and the colour in the middle of it. No colour
+    /// while the pixels can't be read yet.
+    lens: ui.ImageId = ui.ImageId.none()
+    lens_side: f32 = 0.0
+    under: Option<Rgb> = .None
+    over_bar: bool = false
+    /// The shape of the pointer that is drawn here (see pointer.blood); 0 while Windows shows its own.
+    shape: u32 = 0
+    /// Windows' own pointer has the magnifier with it (see ride.blood): neither is drawn here.
+    rides: bool = false
+    /// The colour just copied.
+    copied: Option<Rgb> = .None
+    // What is typed into the size fields.
+    wide: str = ""
+    tall: str = ""
+    // When things began, and how far they have faded in.
+    opened: u64 = 0
+    hint_at: u64 = 0
+    bar_at: u64 = 0
+    copied_at: u64 = 0
+    hint: f32 = 0.0
+    bar: f32 = 0.0
+    /// Windows' animations are off.
+    still: bool = false
+}
+
+/// How long to wait before explaining how to capture, and how long "Copied" shows.
+priv const HINT_AFTER: u64 = 700_000_000
+priv const COPIED_FOR: u64 = 1_200_000_000
+
+/// How far something that started at `from` and takes `length` has come.
+priv fn faded(from: u64, now: u64, length: u64, still: bool) -> f32 {
+    if still || now >= from + length { 1.0 } else if now <= from { 0.0 } else { (now - from).to_f32() / length.to_f32() }
+}
+
+/// A rectangle of the desktop in points of the window.
+pub fn Stage.place(s: Stage, a: Area) -> ui.Rect {
+    box((a.x - s.bounds.x).to_f32() * s.px, (a.y - s.bounds.y).to_f32() * s.px, a.w.to_f32() * s.px, a.h.to_f32() * s.px)
+}
+
+/// The display `p` is on.
+pub fn Stage.screen_at(s: Stage, p: Spot) -> Option<u64> {
+    for i in 0..s.screens.len() { if s.screens[i].has(p) { return .Some(i) } }
+    .None
+}
+
+/// The display that shows the bar: the one with the selection's bottom edge.
+pub fn Stage.bar_screen(s: Stage, sel: Area) -> u64 {
+    let mid = sel.mid()
+    if s.screen_at(spot(mid.x, sel.b() - 1)) is .Some(i) { return i }
+    if s.screen_at(mid) is .Some(i) { return i }
+    let best: u64 = 0
+    for i in 0..s.screens.len() { if s.screens[i].far2(mid) < s.screens[best].far2(mid) { best = i } }
+    best
+}
+
+pub fn Stage.shows_lens(s: Stage) -> bool {
+    if !s.magnifier || s.over_bar || s.sel.drag is .Move { .. } { return false }
+    if s.sel.resting() { if s.sel.sel is .Some(a) { return !a.has(s.sel.cursor) } }
+    true
+}
+
+/// Works out what fades and what is due at `now`. Gives the time of the next change that comes
+/// by itself: `now` while something fades, 0 for none.
+pub fn Stage.step(mut s: Stage, now: u64) -> u64 {
+    let next: u64 = 0
+    let idle = s.sel.sel is .None && !s.sel.dragging()
+    if !idle {
+        s.hint_at = 0
+        s.hint = 0.0
+    } else if now < s.opened + HINT_AFTER {
+        next = s.opened + HINT_AFTER
+    } else {
+        if s.hint_at == 0 { s.hint_at = now }
+        s.hint = faded(s.hint_at, now, 150_000_000, s.still)
+        if s.hint < 1.0 { next = now }
+    }
+    if s.sel.resting() {
+        if s.bar_at == 0 { s.bar_at = now }
+        s.bar = faded(s.bar_at, now, 90_000_000, s.still)
+        if s.bar < 1.0 { next = now }
+    } else {
+        s.bar_at = 0
+        s.bar = 0.0
+        s.over_bar = false
+    }
+    if s.copied is .Some(_) {
+        if now >= s.copied_at + COPIED_FOR {
+            s.copied = .None
+        } else if next != now && (next == 0 || s.copied_at + COPIED_FOR < next) {
+            next = s.copied_at + COPIED_FOR
+        }
+    }
+    next
+}
+
+/// The fields say how large the selection is.
+pub fn Stage.sync_text(mut s: Stage) {
+    if s.sel.sel is .Some(a) {
+        s.wide = "${a.w}"
+        s.tall = "${a.h}"
+    }
+}
+
+/// The selection becomes as large as the fields say.
+pub fn Stage.apply_text(mut s: Stage) {
+    let .Some(a) = s.sel.sel else { return }
+    let w = (std.num.parse_i64(s.wide) ?? a.w.to_i64()).to_i32()
+    let h = (std.num.parse_i64(s.tall) ?? a.h.to_i64()).to_i32()
+    if w != a.w || h != a.h { s.sel.resize_to(w, h) }
+    s.sync_text()
+}
+
+/// At most five digits.
+priv fn digits(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 && out.len() < 5 { out.push("${b - 48}") }
+    }
+    out
+}
+
+priv fn on_stage(mut s: Stage, move m: StageMsg, move c: ui.Cmds<StageMsg>) -> ui.Cmds<StageMsg> {
+    match move m {
+        .Do { what } => s.sel.finish = .Some(what)
+        .Wide { text } => s.wide = digits(text)
+        .Tall { text } => s.tall = digits(text)
+        .Enter => {
+            s.apply_text()
+            c.focus(ui.Id.none())
+        }
+        .Escape => {
+            s.sync_text()
+            c.focus(ui.Id.none())
+        }
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+priv fn draw_stage(s: Stage, mut v: ui.View<StageMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.Escape, ui.Mods {}, .Escape)
+        for i in 0..s.screens.len() {
+            if s.flats[i].is_none() { continue }
+            let r = s.place(s.screens[i])
+            v.stack_at("flat", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+                v.image("i", ui.Size { w: r.w, h: r.h }, s.flats[i])
+            }
+        }
+        v.stack("marks", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_marks(s, mut v) }
+        let here = s.screen_at(s.sel.cursor)
+        if here is .Some(i) { if s.hint > 0.0 { draw_hint(s, mut v, i) } }
+        if s.sel.sel is .Some(a) { if s.bar > 0.0 { draw_bar(s, mut v, a) } }
+        let lens = false
+        if here is .Some(i) {
+            if s.under is .Some(c) {
+                if s.shows_lens() {
+                    if !s.rides { draw_lens(s, mut v, i, c) }
+                    lens = true
+                }
+            }
+            if s.copied is .Some(c) {
+                if !lens {
+                    let p = s.place(area(s.sel.cursor.x, s.sel.cursor.y, 1, 1))
+                    let z = s.scales[i]
+                    v.stack("copied", ui.Box { w: .Fill, h: .Fill }) { mut v => paint_tag(mut v, s.k, p.x + 16.0 * z, p.y - 40.0 * z, "Copied ${hex(c)}", 1.05 * z) }
+                }
+            }
+        }
+        draw_tip(mut v, s.k, s.bounds.w.to_f32() * s.px, s.bounds.h.to_f32() * s.px, if here is .Some(i) { s.scales[i] } else { 1.0 })
+        if here is .Some(i) { if s.shape != 0 && !s.rides { draw_pointer(mut v, s.place(area(s.sel.cursor.x, s.sel.cursor.y, 1, 1)), s.scales[i], s.shape) } }
+    }
+}
+
+/// What the screen shows at `q`, where the frozen picture has `c`: with the dim and the guide
+/// lines over it. Windows' pointer turns that over where its shape says so.
+pub fn Stage.shown(s: Stage, q: Spot, c: Rgb) -> Rgb {
+    let out = c
+    // A display drawn from memory has both blended in light by the library, the others by Windows
+    // with plain arithmetic (see `glass`).
+    let flat = match s.screen_at(q) { .Some(i) => !s.flats[i].is_none(), .None => false }
+    let lit = match s.lit() { .Some(a) => a.has(q), .None => false }
+    if !lit { out = if flat { laid(out, BLACK, s.k.shade_inside()) } else { mix(out, BLACK, s.k.shade()) } }
+    if s.guides && (s.sel.sel is .None || s.sel.drag is .Create { .. } || s.sel.drag is .Resize { .. }) && (q.x == s.sel.cursor.x || q.y == s.sel.cursor.y) {
+        // Where the two lines cross there are two of them.
+        for _ in 0u32..(if q.x == s.sel.cursor.x && q.y == s.sel.cursor.y { 2u32 } else { 1u32 }) {
+            out = if flat { laid(out, WHITE, 70.0 / 255.0) } else { mix(out, WHITE, 70.0 / 255.0) }
+        }
+    }
+    out
+}
+
+/// `over` laid over `under` with a share of `a`, blended in light as the library does it.
+priv fn laid(under: Rgb, over: Rgb, a: f32) -> Rgb { rgb(laid1(under.r, over.r, a), laid1(under.g, over.g, a), laid1(under.b, over.b, a)) }
+
+priv fn laid1(under: u8, over: u8, a: f32) -> u8 {
+    let y = in_light(under) * (1.0 - a) + in_light(over) * a
+    let e: f32 = if y <= 0.0031308 { y * 12.92 } else { 1.055 * std.f32.pow(y, 1.0 / 2.4) - 0.055 }
+    (std.f32.clamp(e, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+priv fn in_light(v: u8) -> f32 {
+    let x = v.to_f32() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// What isn't dim: the selection, or the window a click would select.
+priv fn Stage.lit(s: Stage) -> Option<Area> { if s.sel.sel is .Some(_) { s.sel.sel } else if s.sel.aimed is .Some(_) { s.sel.aimed } else { s.sel.hover } }
+
+/// The dim, the guide lines, the frame and the size.
+priv fn draw_marks(s: Stage, mut v: ui.View<StageMsg>) {
+    let k = s.k
+    for i in 0..s.screens.len() {
+        let live = s.flats[i].is_none()
+        let dim = ui.Color.srgb(0, 0, 0, if live { k.shade() } else { k.shade_inside() })
+        let whole = s.place(s.screens[i])
+        let lit: Option<Area> = match s.lit() { .Some(a) => s.screens[i].overlap(a), .None => .None }
+        match lit {
+            .None => fill(mut v, whole, dim, 0.0)
+            .Some(a) => {
+                let r = s.place(a)
+                fill(mut v, box(whole.x, whole.y, whole.w, r.y - whole.y), dim, 0.0)
+                fill(mut v, box(whole.x, below(r), whole.w, below(whole) - below(r)), dim, 0.0)
+                fill(mut v, box(whole.x, r.y, r.x - whole.x, r.h), dim, 0.0)
+                fill(mut v, box(right_of(r), r.y, right_of(whole) - right_of(r), r.h), dim, 0.0)
+            }
+        }
+    }
+    let here = s.screen_at(s.sel.cursor)
+    if here is .Some(i) {
+        if s.guides && (s.sel.sel is .None || s.sel.drag is .Create { .. } || s.sel.drag is .Resize { .. }) {
+            let d = s.place(s.screens[i])
+            let p = s.place(area(s.sel.cursor.x, s.sel.cursor.y, 1, 1))
+            let c = if s.flats[i].is_none() { glass(WHITE, 70) } else { white_a(70) }
+            fill(mut v, box(d.x, p.y, d.w, p.h), c, 0.0)
+            fill(mut v, box(p.x, d.y, p.w, d.h), c, 0.0)
+        }
+    }
+    let .Some(sel) = s.lit() else { return }
+    let picks = s.sel.sel is .None
+    let on = here ?? s.bar_screen(sel)
+    let z = s.scales[on]
+    // The frame goes around the selection; a side on the edge of a display would end up off it,
+    // so that one goes just inside.
+    let r = s.place(sel)
+    let in_by = 3.0 * z
+    let left: f32 = 0.0
+    let top: f32 = 0.0
+    let right: f32 = 0.0
+    let bottom: f32 = 0.0
+    for d in s.screens {
+        if d.overlap(sel) is .None { continue }
+        if sel.x == d.x { left = in_by }
+        if sel.y == d.y { top = in_by }
+        if sel.r() == d.r() { right = in_by }
+        if sel.b() == d.b() { bottom = in_by }
+    }
+    let settled = s.sel.resting()
+    let line = if s.flats[on].is_none() { glass(k.p.selection, 210) } else { ink_a(k.p.selection, 210) }
+    paint_frame(mut v, k, box(r.x + left, r.y + top, r.w - left - right, r.h - top - bottom), z, s.px, settled, line)
+    if !settled || picks {
+        // Above the top left corner, or just inside it at the top of the screen.
+        let b = s.bar_screen(sel)
+        let z = s.scales[b]
+        let d = s.place(s.screens[b])
+        let y = if r.y - 40.0 * z > d.y { r.y - 11.0 * z } else { r.y + 36.0 * z }
+        paint_tag(mut v, k, std.f32.max(r.x, d.x + 8.0 * z) - 3.0 * z, y - std.f32.round(25.0 * z), "${sel.w} × ${sel.h}", 1.05 * z)
+    }
+}
+
+/// What to do, for someone who has not started after a moment.
+priv fn draw_hint(s: Stage, mut v: ui.View<StageMsg>, i: u64) {
+    let k = s.k
+    let z = s.scales[i]
+    let d = s.place(s.screens[i])
+    let bold = strong(13.5 * z)
+    let plain = sans(13.5 * z)
+    let keys = ["Ctrl+A", "Ctrl+Shift+A", "Esc"]
+    let does = ["this display", "every display", "cancel"]
+    let several = s.screens.len() > 1
+    let picks = s.windows.len() > 0
+    let ask = if s.sel.then == .Record { if picks { "Drag over what to record, or click a window" } else { "Drag over what to record" } } else if s.sel.then == .Either { if picks { "Drag over text or a QR code, or click a window" } else { "Drag over text or a QR code" } } else if picks { "Drag, or click a window" } else { "Drag to select" }
+    let w = 36.0 * z + v.measure_text(ask, bold)
+    for n in 0u64..3u64 {
+        if n == 1 && !several { continue }
+        w += 30.0 * z + keys_width(mut v, keys[n], 0.95 * z) + v.measure_text(does[n], plain)
+    }
+    w = std.f32.ceil(w)
+    let h = std.f32.round(44.0 * z)
+    let style = v.style(ui.Style { opacity: s.hint, group_opacity: true, ..panel_style(k, 12.0, z) })
+    put(mut v, "hint", box(std.f32.round(d.x + (d.w - w) / 2.0), d.y + std.f32.round(24.0 * z), w, h), style) { mut v =>
+        let x = 18.0 * z
+        words(mut v, box(x, 0.0, w, h), ask, bold, k.text)
+        x += v.measure_text(ask, bold)
+        for n in 0u64..3u64 {
+            if n == 1 && !several { continue }
+            x = paint_keys(mut v, k, x + 22.0 * z, h / 2.0, keys[n], 0.95 * z, k.surface, k.text) + 8.0 * z
+            words(mut v, box(x, 0.0, w, h), does[n], plain, k.dim)
+            x += v.measure_text(does[n], plain)
+        }
+    }
+}
+
+/// Where the bar of this size goes: under the selection, else above it, else inside, and always
+/// on the display.
+priv fn bar_place(sel: ui.Rect, d: ui.Rect, w: f32, h: f32, z: f32) -> ui.Rect {
+    let gap = 14.0 * z
+    let edge = 8.0 * z
+    let y = below(sel) + gap
+    if y + h > below(d) - edge {
+        y = sel.y - gap - h
+        if y < d.y + edge { y = below(sel) - gap - h }
+    }
+    let x = std.f32.clamp(sel.x + (sel.w - w) / 2.0, d.x + edge, std.f32.max(right_of(d) - w - edge, d.x + edge))
+    box(std.f32.round(x), std.f32.round(std.f32.clamp(y, d.y + edge, std.f32.max(below(d) - h - edge, d.y + edge))), w, h)
+}
+
+/// The bar's own group, to find where it is.
+priv fn bar_id() -> ui.Id { ui.Id.root().child("root").child("bar").child("at") }
+
+priv fn draw_bar(s: Stage, mut v: ui.View<StageMsg>, sel: Area) {
+    let k = s.k
+    let i = s.bar_screen(sel)
+    let z = s.scales[i]
+    let edit = Face { kind: .Quiet, on_panel: true, icon: .Some(.Edit), label: "Edit", says: "Draw on it", keys: "E", h: 36.0, z }
+    let pin = Face { icon: .Some(.Pin), label: "Pin", says: "Keep it on top of everything", keys: "P", ..edit }
+    let read = Face { icon: .Some(.Words), label: "Text", says: "Copy the text in it", keys: "T", ..edit }
+    let code = Face { icon: .Some(.Code), label: "QR", says: "Copy what the QR code says", keys: "Q", ..edit }
+    let more = Face { icon: .Some(.More), label: "Scroll", says: "Scroll down and capture all of it", keys: "S", ..edit }
+    let film = Face { icon: .Some(.Record), label: "Record", says: "Record it as a video", keys: "R", ..edit }
+    let copy = Face { kind: .Primary, icon: .Some(.Copy), label: "Copy", says: "To the clipboard", keys: "Enter", ..edit }
+    let cancel = Face { icon: .Some(.Close), label: "", says: "Cancel", keys: "Esc", ..edit }
+    let field = 44.0 * z
+    let cross = 14.0 * z
+    let we = button_width(mut v, edit)
+    let wp = button_width(mut v, pin)
+    let wt = button_width(mut v, read)
+    let wq = button_width(mut v, code)
+    let wm = button_width(mut v, more)
+    let wf = button_width(mut v, film)
+    let wc = button_width(mut v, copy)
+    let tall = 36.0 * z
+    let w = field * 2.0 + cross + we + wp + wt + wq + wm + wf + wc + tall + (12.0 + 10.0 + 10.0 + 6.0 + 4.0) * z
+    let at = bar_place(s.place(sel), s.place(s.screens[i]), std.f32.ceil(w), std.f32.round(48.0 * z), z)
+    let style = v.style(ui.Style { opacity: s.bar, group_opacity: true, ..panel_style(k, 13.0, z) })
+    put(mut v, "bar", at, style) { mut v =>
+        let y = 6.0 * z
+        let x = 6.0 * z
+        words(mut v, box(x + field, y, cross, tall), "×", ui.Font.aligned(12.5 * z, FACE_MONO, .Center), k.faint)
+        let box_style = v.style(ui.Style {
+            bg: .Some(k.raised), hover_bg: .Some(k.surface), pressed_bg: .Some(k.surface_hi), radius: k.round(R_CTRL * z), pad: ui.Insets.xy(4.0 * z, 0.0)
+            color: .Some(k.text), caret_ink: .Some(k.accent), text_align: .Some(.Center)
+        })
+        let spec = ui.FieldSpec { w: fixed(field), h: fixed(tall), font: .Some(ui.Font.aligned(13.5 * z, FACE_MONO, .Center)), style: box_style }
+        put(mut v, "wide", box(x, y, field, tall), ui.StyleId.none()) { mut v => v.field("f", "Width in pixels", s.wide, spec) { move t => StageMsg.Wide { text: t } } }
+        x += field + cross
+        put(mut v, "tall", box(x, y, field, tall), ui.StyleId.none()) { mut v => v.field("f", "Height in pixels", s.tall, spec) { move t => StageMsg.Tall { text: t } } }
+        x += field + 10.0 * z
+        put(mut v, "edit", box(x, y, we, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, edit, .Do { what: .Edit }) }
+        x += we + 2.0 * z
+        put(mut v, "pin", box(x, y, wp, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, pin, .Do { what: .Pin }) }
+        x += wp + 2.0 * z
+        put(mut v, "text", box(x, y, wt, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, read, .Do { what: .Text }) }
+        x += wt + 2.0 * z
+        put(mut v, "code", box(x, y, wq, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, code, .Do { what: .Code }) }
+        x += wq + 2.0 * z
+        put(mut v, "more", box(x, y, wm, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, more, .Do { what: .Scroll }) }
+        x += wm + 2.0 * z
+        put(mut v, "film", box(x, y, wf, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, film, .Do { what: .Record }) }
+        x += wf + 6.0 * z
+        put(mut v, "copy", box(x, y, wc, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, copy, .Do { what: .Copy }) }
+        x += wc + 4.0 * z
+        put(mut v, "cancel", box(x, y, tall, tall), ui.StyleId.none()) { mut v => button(mut v, "b", k, cancel, .Do { what: .Cancel }) }
+    }
+}
+
+/// The magnifier's measures at a scale of `z`, its picture `inner` wide: with its rim, how far
+/// from the pointer it is, the gap to the card under it and how high that is.
+@derive(Copy)
+pub struct LensSize { rim: f32, side: f32, off: f32, gap: f32, card: f32 }
+
+pub fn lens_size(inner: f32, z: f32) -> LensSize {
+    let rim = std.f32.round(3.0 * z)
+    LensSize { rim, side: inner + rim * 2.0, off: 22.0 * z, gap: 8.0 * z, card: std.f32.round(52.0 * z) }
+}
+
+/// Whether the magnifier is to the left of the pointer at `p` and above it: where it would leave
+/// the display `d` otherwise.
+pub fn LensSize.turned(m: LensSize, p: ui.Rect, d: ui.Rect, z: f32) -> (bool, bool) {
+    (p.x + m.off + m.side > right_of(d) - 6.0 * z, p.y + m.off + m.side + m.gap + m.card > below(d) - 6.0 * z)
+}
+
+/// What the magnifier shows.
+@derive(Copy)
+pub struct LensView {
+    pic: ui.ImageId
+    inner: f32
+    /// The colour in the middle, whether it is the one just copied, and where that is.
+    c: Rgb
+    same: bool
+    at: Spot
+}
+
+/// The magnifier by the pointer, with the colour under it.
+priv fn draw_lens(s: Stage, mut v: ui.View<StageMsg>, i: u64, c: Rgb) {
+    let z = s.scales[i]
+    let p = s.place(area(s.sel.cursor.x, s.sel.cursor.y, 1, 1))
+    let m = lens_size(s.lens_side, z)
+    let turned = m.turned(p, s.place(s.screens[i]), z)
+    let x = if turned.0 { p.x - m.off - m.side } else { p.x + m.off }
+    let y = if turned.1 { p.y - m.off - m.side - m.gap - m.card } else { p.y + m.off }
+    let same = match s.copied { .Some(o) => o == c, .None => false }
+    draw_lens_at(mut v, s.k, m, z, x, y, LensView { pic: s.lens, inner: s.lens_side, c, same, at: spot(s.sel.cursor.x - s.bounds.x, s.sel.cursor.y - s.bounds.y) })
+}
+
+/// The magnifier with its top left corner at `x`, `y`.
+priv fn draw_lens_at<Msg>(mut v: ui.View<Msg>, k: Look, m: LensSize, z: f32, x: f32, y: f32, l: LensView) {
+    let side = m.side
+    let round = v.style(panel_style(k, side / 2.0 / z, z))
+    put(mut v, "lens", box(x, y, side, side), round) { mut v =>
+        put(mut v, "pic", box(m.rim, m.rim, l.inner, l.inner), ui.StyleId.none()) { mut v => v.image("i", ui.Size { w: l.inner, h: l.inner }, l.pic) }
+    }
+    let flat = v.style(panel_style(k, 10.0, z))
+    put(mut v, "card", box(x, y + side + m.gap, side, m.card), flat) { mut v =>
+        let sw = 14.0 * z
+        let _ = v.paint_rect(ui.PaintRect { at: box(11.0 * z, 9.0 * z, sw, sw), fill: ink(l.c), radius: k.round(4.0 * z), border_w: z, border_color: k.line_strong })
+        words(mut v, box(33.0 * z, 9.0 * z, side, sw), if l.same { "Copied" } else { hex(l.c) }, mono(12.5 * z), k.text)
+        let kw = keys_width(mut v, "C", 0.75 * z)
+        let _ = paint_keys(mut v, k, side - 9.0 * z - kw, 16.0 * z, "C", 0.75 * z, k.surface, k.text)
+        words(mut v, box(11.0 * z, 28.0 * z, side, 16.0 * z), "${l.at.x}, ${l.at.y}", mono(12.0 * z), k.dim)
+    }
+}
+
+test "the bar stays on the display" {
+    let d = box(0.0, 0.0, 1000.0, 600.0)
+    let under = bar_place(box(300.0, 100.0, 200.0, 200.0), d, 300.0, 48.0, 1.0)
+    assert under.x == 250.0 && under.y == 314.0
+    let above = bar_place(box(0.0, 300.0, 200.0, 290.0), d, 300.0, 48.0, 1.0)
+    assert above.x == 8.0 && above.y == 238.0
+    let within = bar_place(d, d, 300.0, 48.0, 1.0)
+    assert within.x == 350.0 && within.y == 538.0
+}
+
+test "the hint waits, the bar fades in, and the size can be typed" {
+    let s = Stage { k: Look.new(false, Colours {}, false), bounds: area(0, 0, 500, 300), screens: [area(0, 0, 500, 300)], scales: [1.0], flats: [ui.ImageId.none()] }
+    s.sel.bounds = s.bounds
+    s.opened = 1_000_000_000
+    assert s.step(1_100_000_000) == 1_700_000_000 && s.hint == 0.0
+    assert s.step(1_800_000_000) == 1_800_000_000
+    let _ = s.step(1_875_000_000)
+    assert s.hint > 0.4 && s.hint < 0.6
+    assert s.step(2_000_000_000) == 0 && s.hint == 1.0
+    s.sel.select(area(10, 10, 100, 50))
+    let _ = s.step(3_000_000_000)
+    assert s.hint == 0.0 && s.bar == 0.0
+    assert s.step(3_200_000_000) == 0 && s.bar == 1.0
+    s.wide = digits("2a4 0px")
+    s.tall = ""
+    s.apply_text()
+    assert s.sel.sel == .Some(area(10, 10, 240, 50)) && s.wide == "240" && s.tall == "50"
+}

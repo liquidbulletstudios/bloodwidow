@@ -1,0 +1,229 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The desktop pictures, laid out on each display the way Windows does it: the map of displays in
+/// the main window shows them.
+namespace bloodwidow
+
+/// How a picture that is not shaped like the display is fitted to it.
+@derive(Copy, Eq)
+pub enum Fitting { Stretch, Fill, Whole, Middle }
+
+/// A display and what is on its desktop, at most `WALL_W` pixels wide.
+pub struct Wall { at: Area = Area {}, pic: Pic = Pic {} }
+
+priv const WALL_W: u32 = 1280
+/// No desktop picture is larger than this file.
+priv const WALL_FILE: u64 = 314_572_800
+
+/// Where a picture of `iw` by `ih` goes on a display of `w` by `h`.
+priv fn wall_place(f: Fitting, iw: f32, ih: f32, w: f32, h: f32) -> ui.Rect {
+    let s: f32 = match f {
+        .Stretch => return box(0.0, 0.0, w, h)
+        .Fill => std.f32.max(w / iw, h / ih)
+        .Whole => std.f32.min(w / iw, h / ih)
+        .Middle => 1.0
+    }
+    box((w - iw * s) / 2.0, (h - ih * s) / 2.0, iw * s, ih * s)
+}
+
+/// A display of `w` by `h` with the picture at `r` on it and `ground` around that, made small.
+priv fn on_display(p: Pic, r: ui.Rect, w: f32, h: f32, ground: Rgb) -> Pic {
+    let k = std.f32.min(WALL_W.to_f32() / w, 1.0)
+    let ow = std.num.max<u32>(std.f32.round(w * k).to_u32(), 1)
+    let oh = std.num.max<u32>(std.f32.round(h * k).to_u32(), 1)
+    let out = Pic.blank(ow, oh)
+    out.dab(0, 0, ow, oh, ground)
+    // What shows of the picture, in pixels of the result, and the part of it that is there.
+    let x0 = std.f32.clamp(std.f32.round(r.x * k), 0.0, ow.to_f32())
+    let x1 = std.f32.clamp(std.f32.round(right_of(r) * k), 0.0, ow.to_f32())
+    let y0 = std.f32.clamp(std.f32.round(r.y * k), 0.0, oh.to_f32())
+    let y1 = std.f32.clamp(std.f32.round(below(r) * k), 0.0, oh.to_f32())
+    if x1 <= x0 || y1 <= y0 { return out }
+    let sx = source_part(x0, x1, r.x * k, p.w, r.w * k)
+    let sy = source_part(y0, y1, r.y * k, p.h, r.h * k)
+    let nw = (x1 - x0).to_u32()
+    let nh = (y1 - y0).to_u32()
+    let shown = if sx.1 - sx.0 == p.w && sy.1 - sy.0 == p.h { p.sized(nw, nh) } else { p.part(sx.0, sy.0, sx.1 - sx.0, sy.1 - sy.0).sized(nw, nh) }
+    let line = nw.to_u64() * 4
+    for y in 0..nh { out.px.copy_from_slice(((y0.to_u32() + y).to_u64() * ow.to_u64() + x0.to_u64()) * 4, shown.px, y.to_u64() * line, line) }
+    out
+}
+
+/// The pixels of a picture, `n` in a row over `long` pixels of the result from `from` on, that
+/// are seen between `a` and `b`.
+priv fn source_part(a: f32, b: f32, from: f32, n: u32, long: f32) -> (u32, u32) {
+    let each = n.to_f32() / long
+    let lo = std.num.min<u32>(std.f32.max(std.f32.floor((a - from) * each + 0.001), 0.0).to_u32(), n - 1)
+    let hi = std.num.clamp<u32>(std.f32.max(std.f32.ceil((b - from) * each - 0.001), 0.0).to_u32(), lo + 1, n)
+    (lo, hi)
+}
+
+/// Lifts a dark picture: dimmed as it is, nothing would be left of it on the map.
+@overflow(wrap)
+pub fn Pic.expose(mut p: Pic) {
+    let n = p.px.len() / 4
+    if n == 0 { return }
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= p.px.len() {
+        sum += (p.px[i].to_u32() * 19 + p.px[i + 1].to_u32() * 183 + p.px[i + 2].to_u32() * 54).to_u64()
+        i += 4
+    }
+    let mean = (sum / n).to_f32() / 256.0 / 255.0
+    let dark = 1.0 - std.f32.clamp((mean - 0.04) / 0.22, 0.0, 1.0)
+    if dark <= 0.0 { return }
+    let gamma = 1.0 - 0.36 * dark
+    let floor = 0.09 * dark
+    let to: [u8; 256] = [0u8; 256]
+    for v in 0u64..256u64 { to[v] = ((floor + (1.0 - floor) * std.f32.pow(v.to_f32() / 255.0, gamma)) * 255.0 + 0.5).to_u8() }
+    i = 0
+    while i + 4 <= p.px.len() {
+        p.px[i] = to[p.px[i].to_u64()]
+        p.px[i + 1] = to[p.px[i + 1].to_u64()]
+        p.px[i + 2] = to[p.px[i + 2].to_u64()]
+        i += 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What Windows has to say about it
+// ---------------------------------------------------------------------------
+
+/// Eight bytes of memory. Threads in the background may not look at memory any other way.
+priv fn word_at(at: u64) -> u64 needs { Proc } {
+    let b: [u8; 8] = [0u8; 8]
+    let _ = Proc.copy_bytes(mut b, at, 8)
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// The address of method `n` of a COM object.
+priv fn method(obj: u64, n: u64) -> u64 needs { Proc } { word_at(word_at(obj) + n * 8) }
+
+/// A text Windows made; it is let go of here.
+priv fn taken_text(at: u64) -> str needs { Win } {
+    if at == 0 { return "" }
+    let units = std.Vec.filled(Win.text_len(at).to_u64() + 1, 0u16)
+    let bytes = units.len() * 2
+    let _ = Win.copy_units_in(mut units, at, bytes)
+    Win.task_free(at)
+    from_wide(units)
+}
+
+/// What is on the desktop: how it is fitted, the colour behind it, and one file a display ("" for
+/// a plain desktop).
+priv struct Desk { fitting: Fitting = .Fill, across: bool = false, ground: Rgb = BLACK, files: Vec<str> }
+
+priv fn read_desk(list: [Area]) -> Desk needs { Win, Com, Proc } {
+    let desk = Desk { files: [] }
+    for _ in 0..list.len() { desk.files.push("") }
+    let obj: u64 = 0
+    // DesktopWallpaper, IDesktopWallpaper
+    if Win.com_new(guid(0xC2CF3110, 0x460E, 0x4FC1, 0xB9D08A1C0C9CC4BD), 0, 0x17, guid(0xB92B56A9, 0x8B55, 0x4E14, 0x9A890199BBB6F93B), mut obj) < 0 || obj == 0 { return desk }
+    let n: u32 = 4
+    let _ = Com.com_number(method(obj, 11), obj, mut n)
+    desk.fitting = match n { 0 => .Middle, 2 => .Stretch, 3 => .Whole, _ => .Fill }
+    desk.across = n == 5
+    let c: u32 = 0
+    let _ = Com.com_number(method(obj, 9), obj, mut c)
+    desk.ground = rgb((c & 255).to_u8(), (c >> 8 & 255).to_u8(), (c >> 16 & 255).to_u8())
+    let count: u32 = 0
+    let _ = Com.com_number(method(obj, 6), obj, mut count)
+    for i in 0..count {
+        let id: u64 = 0
+        if Com.com_enum(method(obj, 5), obj, i, mut id) < 0 || id == 0 { continue }
+        let r = Rect {}
+        // Displays that are switched off are still listed, but have no place.
+        if Com.com_rect(method(obj, 7), obj, id, mut r) >= 0 {
+            let a = r.area()
+            for j in 0..list.len() {
+                if a == list[j] || a.has(list[j].mid()) {
+                    let file: u64 = 0
+                    if Com.com_by_name(method(obj, 4), obj, id, mut file) >= 0 { desk.files[j] = taken_text(file) }
+                }
+            }
+        }
+        Win.task_free(id)
+    }
+    let _ = Com.com0(method(obj, 2), obj)
+    desk
+}
+
+priv fn read_wall(path: str) -> Option<Pic> needs { Proc, std.sys.Fs } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { _ => 0 }
+    if size == 0 || size > WALL_FILE { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    Pic.from_file(bytes)
+}
+
+/// Every display's desktop picture, one after the other as they are ready. `spare` is Windows' own
+/// copy, for a file that is gone or in a format not known here.
+priv fn read_walls(list: [Area], spare: str, tell: (move Wall) -> () from { tell }) needs { Win, Com, Proc, std.sys.Fs } {
+    if list.len() == 0 { return }
+    let desk = read_desk(list)
+    let all = list[0]
+    for a in list { all = all.around(a) }
+    // The same file on every display is read once.
+    let last = ""
+    let pic = Pic {}
+    for i in 0..list.len() {
+        let a = list[i]
+        let w = a.w.to_f32()
+        let h = a.h.to_f32()
+        let file = desk.files[i].clone()
+        if file.len() == 0 {
+            let plain = Pic.blank(4, 4)
+            plain.dab(0, 0, 4, 4, desk.ground)
+            plain.expose()
+            tell(Wall { at: a, pic: move plain })
+            continue
+        }
+        if file != last {
+            pic = read_wall(file) ?? (read_wall(spare) ?? Pic {})
+            last = file.clone()
+        }
+        if pic.w == 0 { continue }
+        let r = if desk.across {
+            let whole = wall_place(.Fill, pic.w.to_f32(), pic.h.to_f32(), all.w.to_f32(), all.h.to_f32())
+            box(whole.x - (a.x - all.x).to_f32(), whole.y - (a.y - all.y).to_f32(), whole.w, whole.h)
+        } else {
+            wall_place(desk.fitting, pic.w.to_f32(), pic.h.to_f32(), w, h)
+        }
+        let out = on_display(pic, r, w, h, desk.ground)
+        out.expose()
+        tell(Wall { at: a, pic: move out })
+    }
+}
+
+test "desktop pictures are fitted as Windows does it" {
+    // Twice as wide as high, on a display of the usual shape.
+    let p = Pic.blank(80, 40)
+    p.dab(0, 0, 80, 40, rgb(120, 120, 120))
+    p.dab(0, 0, 40, 40, rgb(200, 0, 0))
+    let whole = test_wall(p, .Whole)
+    assert whole.w == 160 && whole.h == 120
+    assert whole.at(80, 2) == rgb(0, 0, 90) && whole.at(80, 117) == rgb(0, 0, 90)
+    assert whole.at(20, 60) == rgb(200, 0, 0) && whole.at(140, 60) == rgb(120, 120, 120)
+    let full = test_wall(p, .Fill)
+    assert full.at(2, 2) == rgb(200, 0, 0) && full.at(157, 117) == rgb(120, 120, 120)
+    let middle = test_wall(p, .Middle)
+    assert middle.at(39, 60) == rgb(0, 0, 90) && middle.at(42, 60) == rgb(200, 0, 0) && middle.at(118, 60) == rgb(120, 120, 120)
+    // A large display is made small.
+    let large = on_display(p, wall_place(.Fill, 80.0, 40.0, 3840.0, 2160.0), 3840.0, 2160.0, BLACK)
+    assert large.w == 1280 && large.h == 720 && large.at(10, 10) == rgb(200, 0, 0)
+}
+
+priv fn test_wall(p: Pic, f: Fitting) -> Pic { on_display(p, wall_place(f, 80.0, 40.0, 160.0, 120.0), 160.0, 120.0, rgb(0, 0, 90)) }
+
+test "dark pictures are lifted, others left alone" {
+    let p = Pic.blank(4, 4)
+    p.dab(0, 0, 4, 4, rgb(120, 120, 120))
+    p.expose()
+    assert p.at(1, 1) == rgb(120, 120, 120)
+    for v in [0u8, 6, 12, 20, 40] {
+        let d = Pic.blank(4, 4)
+        d.dab(0, 0, 4, 4, rgb(v, v, v))
+        d.expose()
+        assert d.at(2, 2).r >= v
+        if v == 0 { assert d.at(2, 2).r >= 20 && d.at(2, 2).r <= 40 }
+    }
+}

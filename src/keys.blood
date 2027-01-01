@@ -1,0 +1,84 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Keyboard shortcuts, written as text such as `Win+Shift+S`.
+namespace bloodwidow
+
+/// `vk` is the Windows key code, 0 for no key.
+@derive(Copy, Eq)
+pub struct Hotkey { ctrl: bool = false, alt: bool = false, shift: bool = false, win: bool = false, vk: u32 = 0 }
+
+/// Every key a shortcut can end in, and its Windows key code.
+priv const KEY_NAMES: [str; 96] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3",
+    "4", "5", "6", "7", "8", "9", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18",
+    "F19", "F20", "F21", "F22", "F23", "F24", "PrintScreen", "Pause", "ScrollLock", "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "Space",
+    "Tab", "Up", "Down", "Left", "Right", "Backquote", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma",
+    "Period", "Slash", "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9",
+]
+priv const KEY_CODES: [u32; 96] = [
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5A, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D,
+    0x7E, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x2C, 0x13, 0x91, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x20, 0x09, 0x26, 0x28, 0x25, 0x27,
+    0xC0, 0xBD, 0xBB, 0xDB, 0xDD, 0xDC, 0xBA, 0xDE, 0xBC, 0xBE, 0xBF, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+]
+
+/// The key code of a name typed by a person (`s`, `prtsc`, `KeyS`, `ArrowUp`), or 0.
+priv fn key_code(name: str) -> u32 {
+    let n = std.text.ascii_lower_str(std.text.trim(name))
+    if n.len() == 4 && n.starts_with("key") { n = n[3..4].clone() }
+    if n.len() == 6 && n.starts_with("digit") { n = n[5..6].clone() }
+    if n.starts_with("arrow") { n = n[5..n.len()].clone() }
+    let full = match n {
+        "prtsc" | "prtscr" | "printscr" | "print" | "snapshot" => "PrintScreen"
+        "del" => "Delete"
+        "ins" => "Insert"
+        "pgup" => "PageUp"
+        "pgdn" | "pgdown" => "PageDown"
+        "`" | "grave" => "Backquote"
+        _ => n.clone()
+    }
+    for i in 0..KEY_NAMES.len() { if std.text.eq_ignore_ascii_case(KEY_NAMES[i], full) { return KEY_CODES[i] } }
+    0
+}
+
+/// The name of a key code, or "" when a shortcut can't end in it.
+priv fn key_name(vk: u32) -> str {
+    for i in 0..KEY_CODES.len() { if KEY_CODES[i] == vk { return KEY_NAMES[i] } }
+    ""
+}
+
+pub fn Hotkey.parse(text: str) -> Option<Hotkey> {
+    let k = Hotkey {}
+    for part in std.text.split(text, "+") {
+        let p = std.text.ascii_lower_str(std.text.trim(part))
+        match p {
+            "" => {}
+            "ctrl" | "control" => k.ctrl = true
+            "alt" => k.alt = true
+            "shift" => k.shift = true
+            "win" | "super" | "meta" | "cmd" => k.win = true
+            _ => {
+                k.vk = key_code(p)
+                if k.vk == 0 { return .None }
+            }
+        }
+    }
+    if k.vk == 0 { .None } else { .Some(k) }
+}
+
+pub fn Hotkey.text(k: Hotkey) -> str {
+    let s = ""
+    if k.win { s.push("Win+") }
+    if k.ctrl { s.push("Ctrl+") }
+    if k.alt { s.push("Alt+") }
+    if k.shift { s.push("Shift+") }
+    s.push(key_name(k.vk))
+    s
+}
+
+test "shortcuts keep their meaning as text" {
+    let k = Hotkey.parse("win + shift+keys") ?? Hotkey {}
+    assert k.text() == "Win+Shift+S" && k.vk == 0x53
+    assert Hotkey.parse("Ctrl+prtsc") == .Some(Hotkey { ctrl: true, vk: 0x2C })
+    assert Hotkey.parse("Ctrl+Alt") is .None && Hotkey.parse("Ctrl+Nope") is .None && Hotkey.parse("") is .None
+}

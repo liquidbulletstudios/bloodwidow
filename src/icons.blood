@@ -1,0 +1,309 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The icon set: one weight, round ends, drawn as lines on a 24-unit grid.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum Icon { Select, Arrow, Line, Rect, Ellipse, Pen, Highlighter, Text, Blur, Step, Crop, Undo, Redo, Copy, Pin, Edit, Paste, Picture, Aim, Settings, Add, Close, Filled, Words, Code, Soft, Spot, Erase, Loupe, Measure, Picker, Eye, EyeOff, Bin, Up, Down, Less, Mirror, TurnLeft, TurnRight, Save, More, Record, Pause, Resume, Stop }
+
+// 1 x y: start. 2 x y: line to. 3 and three points: curve to. 4: close. 5 cx cy r: circle.
+// 6 x y w h r: rounded rectangle. 7 and 8: circle and rounded rectangle, filled.
+priv const ART_SELECT: [f32; 13] = [
+    1.0, 5.5, 4.0, 2.0, 19.0, 10.2, 2.0, 13.0, 12.6, 2.0, 10.4, 18.8, 4.0,
+]
+priv const ART_ARROW: [f32; 15] = [
+    1.0, 5.5, 18.5, 2.0, 18.5, 5.5, 1.0, 9.5, 5.5, 2.0, 18.5, 5.5, 2.0, 18.5, 14.5,
+]
+priv const ART_LINE: [f32; 6] = [
+    1.0, 5.0, 19.0, 2.0, 19.0, 5.0,
+]
+priv const ART_RECT: [f32; 6] = [
+    6.0, 3.5, 5.5, 17.0, 13.0, 2.0,
+]
+priv const ART_ELLIPSE: [f32; 32] = [
+    1.0, 3.5, 12.0, 3.0, 3.5, 8.4, 7.3, 5.5, 12.0, 5.5, 3.0, 16.7, 5.5, 20.5, 8.4, 20.5, 12.0, 3.0, 20.5, 15.6, 16.7, 18.5, 12.0, 18.5, 3.0, 7.3, 18.5,
+    3.5, 15.6, 3.5, 12.0, 4.0,
+]
+priv const ART_PEN: [f32; 31] = [
+    1.0, 3.5, 16.0, 3.0, 5.5, 6.5, 9.0, 5.0, 10.0, 9.5, 3.0, 11.0, 14.0, 9.5, 18.5, 12.5, 17.0, 3.0, 15.5, 15.5, 14.5, 9.5, 17.0, 9.5, 3.0, 19.0, 9.5,
+    18.0, 15.0, 20.5, 14.5,
+]
+priv const ART_HIGHLIGHTER: [f32; 22] = [
+    1.0, 8.0, 11.5, 2.0, 14.8, 4.2, 2.0, 19.8, 9.0, 2.0, 12.8, 16.0, 2.0, 8.0, 16.0, 4.0, 1.0, 4.0, 20.5, 2.0, 20.0, 20.5,
+]
+priv const ART_TEXT: [f32; 24] = [
+    1.0, 5.0, 7.5, 2.0, 5.0, 5.0, 2.0, 19.0, 5.0, 2.0, 19.0, 7.5, 1.0, 12.0, 5.0, 2.0, 12.0, 19.0, 1.0, 9.5, 19.0, 2.0, 14.5, 19.0,
+]
+priv const ART_BLUR: [f32; 30] = [
+    8.0, 4.0, 4.0, 5.2, 5.2, 1.0, 8.0, 14.8, 4.0, 5.2, 5.2, 1.0, 8.0, 9.4, 9.4, 5.2, 5.2, 1.0, 8.0, 4.0, 14.8, 5.2, 5.2, 1.0, 8.0, 14.8, 14.8, 5.2, 5.2,
+    1.0,
+]
+priv const ART_STEP: [f32; 13] = [
+    5.0, 12.0, 12.0, 8.7, 1.0, 10.2, 9.4, 2.0, 12.4, 7.9, 2.0, 12.4, 16.2,
+]
+priv const ART_CROP: [f32; 18] = [
+    1.0, 7.0, 3.0, 2.0, 7.0, 17.0, 2.0, 21.0, 17.0, 1.0, 3.0, 7.0, 2.0, 17.0, 7.0, 2.0, 17.0, 21.0,
+]
+priv const ART_UNDO: [f32; 32] = [
+    1.0, 8.0, 4.5, 2.0, 3.5, 9.0, 2.0, 8.0, 13.5, 1.0, 3.5, 9.0, 2.0, 14.5, 9.0, 3.0, 17.8, 9.0, 20.5, 11.5, 20.5, 14.5, 3.0, 20.5, 17.5, 17.8, 20.0,
+    14.5, 20.0, 2.0, 10.0, 20.0,
+]
+priv const ART_REDO: [f32; 32] = [
+    1.0, 16.0, 4.5, 2.0, 20.5, 9.0, 2.0, 16.0, 13.5, 1.0, 20.5, 9.0, 2.0, 9.5, 9.0, 3.0, 6.2, 9.0, 3.5, 11.5, 3.5, 14.5, 3.0, 3.5, 17.5, 6.2, 20.0, 9.5,
+    20.0, 2.0, 14.0, 20.0,
+]
+priv const ART_COPY: [f32; 36] = [
+    6.0, 8.8, 8.8, 11.7, 11.7, 2.4, 1.0, 5.6, 15.2, 3.0, 4.4, 15.2, 3.5, 14.3, 3.5, 13.1, 2.0, 3.5, 5.9, 3.0, 3.5, 4.6, 4.6, 3.5, 5.9, 3.5, 2.0, 13.1,
+    3.5, 3.0, 14.3, 3.5, 15.2, 4.4, 15.2, 5.6,
+]
+priv const ART_PIN: [f32; 30] = [
+    1.0, 8.5, 3.8, 2.0, 15.5, 3.8, 1.0, 9.7, 3.8, 2.0, 9.7, 9.8, 2.0, 6.5, 14.2, 2.0, 17.5, 14.2, 2.0, 14.3, 9.8, 2.0, 14.3, 3.8, 1.0, 12.0, 14.2, 2.0,
+    12.0, 20.5,
+]
+priv const ART_EDIT: [f32; 36] = [
+    1.0, 4.0, 20.0, 2.0, 5.2, 15.4, 2.0, 15.8, 4.8, 3.0, 16.6, 4.0, 17.9, 4.0, 18.7, 4.8, 2.0, 19.2, 5.3, 3.0, 20.0, 6.1, 20.0, 7.4, 19.2, 8.2, 2.0, 8.6,
+    18.8, 4.0, 1.0, 13.9, 6.7, 2.0, 17.3, 10.1,
+]
+priv const ART_PASTE: [f32; 19] = [
+    6.0, 5.0, 5.0, 14.0, 15.5, 2.4, 1.0, 9.0, 7.6, 2.0, 15.0, 7.6, 2.0, 15.0, 3.5, 2.0, 9.0, 3.5, 4.0,
+]
+priv const ART_PICTURE: [f32; 25] = [
+    6.0, 3.5, 4.8, 17.0, 14.4, 2.4, 1.0, 4.2, 16.6, 2.0, 9.2, 11.4, 2.0, 13.0, 15.2, 2.0, 15.6, 12.8, 2.0, 19.8, 16.8, 7.0, 15.4, 9.2, 1.4,
+]
+priv const ART_AIM: [f32; 40] = [
+    1.0, 3.8, 8.6, 2.0, 3.8, 3.8, 2.0, 8.6, 3.8, 1.0, 15.4, 3.8, 2.0, 20.2, 3.8, 2.0, 20.2, 8.6, 1.0, 20.2, 15.4, 2.0, 20.2, 20.2, 2.0, 15.4, 20.2, 1.0,
+    8.6, 20.2, 2.0, 3.8, 20.2, 2.0, 3.8, 15.4, 7.0, 12.0, 12.0, 1.7,
+]
+priv const ART_SETTINGS: [f32; 32] = [
+    1.0, 3.5, 8.0, 2.0, 12.6, 8.0, 1.0, 18.4, 8.0, 2.0, 20.5, 8.0, 5.0, 15.5, 8.0, 2.9, 1.0, 3.5, 16.0, 2.0, 5.6, 16.0, 1.0, 11.4, 16.0, 2.0, 20.5, 16.0,
+    5.0, 8.5, 16.0, 2.9,
+]
+priv const ART_ADD: [f32; 12] = [
+    1.0, 12.0, 5.0, 2.0, 12.0, 19.0, 1.0, 5.0, 12.0, 2.0, 19.0, 12.0,
+]
+priv const ART_CLOSE: [f32; 12] = [
+    1.0, 6.0, 6.0, 2.0, 18.0, 18.0, 1.0, 18.0, 6.0, 2.0, 6.0, 18.0,
+]
+priv const ART_FILLED: [f32; 6] = [
+    8.0, 3.5, 5.5, 17.0, 13.0, 2.4,
+]
+
+priv const ART_WORDS: [f32; 57] = [
+    1.0, 3.8, 8.0, 2.0, 3.8, 3.8, 2.0, 8.0, 3.8, 1.0, 16.0, 3.8, 2.0, 20.2, 3.8, 2.0, 20.2, 8.0, 1.0, 20.2, 16.0, 2.0, 20.2, 20.2, 2.0, 16.0, 20.2, 1.0,
+    8.0, 20.2, 2.0, 3.8, 20.2, 2.0, 3.8, 16.0, 1.0, 8.0, 9.0, 2.0, 16.0, 9.0, 1.0, 8.0, 12.0, 2.0, 16.0, 12.0, 1.0, 8.0, 15.0, 2.0, 13.0, 15.0,
+    2.0, 13.0, 15.0,
+]
+priv const ART_CODE: [f32; 48] = [
+    6.0, 3.8, 3.8, 6.4, 6.4, 1.4, 6.0, 13.8, 3.8, 6.4, 6.4, 1.4, 6.0, 3.8, 13.8, 6.4, 6.4, 1.4, 1.0, 13.8, 13.8, 2.0, 13.8, 16.6, 1.0, 20.2, 13.8, 2.0,
+    17.2, 13.8, 2.0, 17.2, 17.0, 1.0, 13.8, 20.2, 2.0, 16.8, 20.2, 1.0, 20.2, 17.4, 2.0, 20.2, 20.2, 2.0, 20.2, 20.2,
+]
+
+priv const ART_SOFT: [f32; 32] = [
+    1.0, 12.0, 3.5, 3.0, 12.0, 3.5, 5.8, 10.4, 5.8, 14.6, 3.0, 5.8, 18.2, 8.6, 20.6, 12.0, 20.6, 3.0, 15.4, 20.6, 18.2, 18.2, 18.2, 14.6, 3.0, 18.2, 10.4, 12.0,
+    3.5, 12.0, 3.5, 4.0,
+]
+priv const ART_SPOT: [f32; 10] = [
+    6.0, 3.5, 5.0, 17.0, 14.0, 2.4, 7.0, 12.0, 12.0, 3.4,
+]
+priv const ART_ERASE: [f32; 27] = [
+    1.0, 9.0, 19.8, 2.0, 4.2, 15.0, 2.0, 14.2, 5.0, 2.0, 19.8, 10.6, 2.0, 10.6, 19.8, 1.0, 9.1, 10.1, 2.0, 14.7, 15.7, 1.0, 9.0, 19.8, 2.0, 20.2, 19.8,
+]
+priv const ART_LOUPE: [f32; 22] = [
+    5.0, 10.5, 10.5, 6.6, 1.0, 15.4, 15.4, 2.0, 20.4, 20.4, 1.0, 10.5, 8.0, 2.0, 10.5, 13.0, 1.0, 8.0, 10.5, 2.0, 13.0, 10.5,
+]
+priv const ART_MEASURE: [f32; 30] = [
+    1.0, 3.5, 12.0, 2.0, 20.5, 12.0, 1.0, 3.5, 7.0, 2.0, 3.5, 17.0, 1.0, 20.5, 7.0, 2.0, 20.5, 17.0, 1.0, 9.2, 9.6, 2.0, 9.2, 12.0, 1.0, 14.8, 9.6, 2.0,
+    14.8, 12.0,
+]
+priv const ART_PICKER: [f32; 28] = [
+    1.0, 4.0, 20.0, 2.0, 5.0, 16.4, 2.0, 13.2, 8.2, 2.0, 15.8, 10.8, 2.0, 7.6, 19.0, 4.0, 1.0, 12.0, 6.4, 2.0, 17.6, 12.0, 1.0, 14.8, 9.2, 2.0, 18.8, 5.2,
+]
+priv const ART_EYE: [f32; 36] = [
+    1.0, 2.8, 12.0, 3.0, 5.0, 7.8, 8.2, 5.8, 12.0, 5.8, 3.0, 15.8, 5.8, 19.0, 7.8, 21.2, 12.0, 3.0, 19.0, 16.2, 15.8, 18.2, 12.0, 18.2, 3.0, 8.2, 18.2, 5.0,
+    16.2, 2.8, 12.0, 4.0, 5.0, 12.0, 12.0, 2.7,
+]
+priv const ART_EYE_OFF: [f32; 38] = [
+    1.0, 2.8, 12.0, 3.0, 5.0, 7.8, 8.2, 5.8, 12.0, 5.8, 3.0, 15.8, 5.8, 19.0, 7.8, 21.2, 12.0, 3.0, 19.0, 16.2, 15.8, 18.2, 12.0, 18.2, 3.0, 8.2, 18.2, 5.0,
+    16.2, 2.8, 12.0, 4.0, 1.0, 4.8, 19.2, 2.0, 19.2, 4.8,
+]
+priv const ART_BIN: [f32; 30] = [
+    1.0, 4.5, 6.5, 2.0, 19.5, 6.5, 1.0, 9.0, 6.3, 2.0, 9.0, 3.8, 2.0, 15.0, 3.8, 2.0, 15.0, 6.3, 1.0, 6.4, 6.8, 2.0, 7.4, 20.2, 2.0, 16.6, 20.2, 2.0,
+    17.6, 6.8,
+]
+priv const ART_UP: [f32; 15] = [
+    1.0, 12.0, 19.0, 2.0, 12.0, 5.5, 1.0, 6.5, 11.0, 2.0, 12.0, 5.5, 2.0, 17.5, 11.0,
+]
+priv const ART_DOWN: [f32; 15] = [
+    1.0, 12.0, 5.0, 2.0, 12.0, 18.5, 1.0, 6.5, 13.0, 2.0, 12.0, 18.5, 2.0, 17.5, 13.0,
+]
+priv const ART_LESS: [f32; 6] = [
+    1.0, 5.0, 12.0, 2.0, 19.0, 12.0,
+]
+priv const ART_MIRROR: [f32; 26] = [
+    1.0, 12.0, 3.5, 2.0, 12.0, 20.5, 1.0, 8.8, 7.0, 2.0, 8.8, 17.0, 2.0, 3.4, 17.0, 4.0, 1.0, 15.2, 7.0, 2.0, 15.2, 17.0, 2.0, 20.6, 17.0, 4.0,
+]
+priv const ART_TURN_L: [f32; 40] = [
+    1.0, 4.4, 4.8, 2.0, 4.4, 10.0, 2.0, 9.6, 10.0, 1.0, 4.6, 9.8, 3.0, 5.8, 6.8, 8.8, 4.8, 12.2, 4.8, 3.0, 16.4, 4.8, 19.8, 8.2, 19.8, 12.4, 3.0, 19.8,
+    16.6, 16.4, 20.0, 12.2, 20.0, 3.0, 9.0, 20.0, 6.4, 18.4, 5.2, 15.8,
+]
+priv const ART_TURN_R: [f32; 40] = [
+    1.0, 19.6, 4.8, 2.0, 19.6, 10.0, 2.0, 14.4, 10.0, 1.0, 19.4, 9.8, 3.0, 18.2, 6.8, 15.2, 4.8, 11.8, 4.8, 3.0, 7.6, 4.8, 4.2, 8.2, 4.2, 12.4, 3.0, 4.2,
+    16.6, 7.6, 20.0, 11.8, 20.0, 3.0, 15.0, 20.0, 17.6, 18.4, 18.8, 15.8,
+]
+
+priv const ART_SAVE: [f32; 63] = [
+    1.0, 5.8, 3.8, 2.0, 15.8, 3.8, 2.0, 20.2, 8.2, 2.0, 20.2, 18.2, 3.0, 20.2, 19.4, 19.4, 20.2, 18.2, 20.2, 2.0, 5.8, 20.2, 3.0, 4.6, 20.2, 3.8, 19.4,
+    3.8, 18.2, 2.0, 3.8, 5.8, 3.0, 3.8, 4.6, 4.6, 3.8, 5.8, 3.8, 1.0, 8.0, 4.0, 2.0, 8.0, 8.6, 2.0, 14.4, 8.6, 2.0, 14.4, 4.0, 1.0, 7.6, 20.0, 2.0, 7.6,
+    13.6, 2.0, 16.4, 13.6, 2.0, 16.4, 20.0,
+]
+
+priv const ART_MORE: [f32; 18] = [
+    1.0, 6.0, 5.6, 2.0, 12.0, 11.6, 2.0, 18.0, 5.6, 1.0, 6.0, 12.6, 2.0, 12.0, 18.6, 2.0, 18.0, 12.6,
+]
+priv const ART_RECORD: [f32; 8] = [
+    5.0, 12.0, 12.0, 8.4, 7.0, 12.0, 12.0, 3.6,
+]
+priv const ART_PAUSE: [f32; 12] = [
+    1.0, 8.5, 5.5, 2.0, 8.5, 18.5, 1.0, 15.5, 5.5, 2.0, 15.5, 18.5,
+]
+priv const ART_RESUME: [f32; 10] = [
+    1.0, 7.6, 5.0, 2.0, 18.6, 12.0, 2.0, 7.6, 19.0, 4.0,
+]
+priv const ART_STOP: [f32; 6] = [
+    8.0, 6.5, 6.5, 11.0, 11.0, 2.0,
+]
+
+/// Draws `icon` with its top left corner at `x`, `y`, `s` wide and high.
+priv fn draw_icon(mut c: ui.canvas.Ctx, icon: Icon, x: f32, y: f32, s: f32, ink: ui.Color, square: bool) {
+    match icon {
+        .Select => draw_art(mut c, ART_SELECT, x, y, s / 24.0, ink, square)
+        .Arrow => draw_art(mut c, ART_ARROW, x, y, s / 24.0, ink, square)
+        .Line => draw_art(mut c, ART_LINE, x, y, s / 24.0, ink, square)
+        .Rect => draw_art(mut c, ART_RECT, x, y, s / 24.0, ink, square)
+        .Ellipse => draw_art(mut c, ART_ELLIPSE, x, y, s / 24.0, ink, square)
+        .Pen => draw_art(mut c, ART_PEN, x, y, s / 24.0, ink, square)
+        .Highlighter => draw_art(mut c, ART_HIGHLIGHTER, x, y, s / 24.0, ink, square)
+        .Text => draw_art(mut c, ART_TEXT, x, y, s / 24.0, ink, square)
+        .Blur => draw_art(mut c, ART_BLUR, x, y, s / 24.0, ink, square)
+        .Step => draw_art(mut c, ART_STEP, x, y, s / 24.0, ink, square)
+        .Crop => draw_art(mut c, ART_CROP, x, y, s / 24.0, ink, square)
+        .Undo => draw_art(mut c, ART_UNDO, x, y, s / 24.0, ink, square)
+        .Redo => draw_art(mut c, ART_REDO, x, y, s / 24.0, ink, square)
+        .Copy => draw_art(mut c, ART_COPY, x, y, s / 24.0, ink, square)
+        .Pin => draw_art(mut c, ART_PIN, x, y, s / 24.0, ink, square)
+        .Edit => draw_art(mut c, ART_EDIT, x, y, s / 24.0, ink, square)
+        .Paste => draw_art(mut c, ART_PASTE, x, y, s / 24.0, ink, square)
+        .Picture => draw_art(mut c, ART_PICTURE, x, y, s / 24.0, ink, square)
+        .Aim => draw_art(mut c, ART_AIM, x, y, s / 24.0, ink, square)
+        .Settings => draw_art(mut c, ART_SETTINGS, x, y, s / 24.0, ink, square)
+        .Add => draw_art(mut c, ART_ADD, x, y, s / 24.0, ink, square)
+        .Close => draw_art(mut c, ART_CLOSE, x, y, s / 24.0, ink, square)
+        .Filled => draw_art(mut c, ART_FILLED, x, y, s / 24.0, ink, square)
+        .Words => draw_art(mut c, ART_WORDS, x, y, s / 24.0, ink, square)
+        .Code => draw_art(mut c, ART_CODE, x, y, s / 24.0, ink, square)
+        .Soft => draw_art(mut c, ART_SOFT, x, y, s / 24.0, ink, square)
+        .Spot => draw_art(mut c, ART_SPOT, x, y, s / 24.0, ink, square)
+        .Erase => draw_art(mut c, ART_ERASE, x, y, s / 24.0, ink, square)
+        .Loupe => draw_art(mut c, ART_LOUPE, x, y, s / 24.0, ink, square)
+        .Measure => draw_art(mut c, ART_MEASURE, x, y, s / 24.0, ink, square)
+        .Picker => draw_art(mut c, ART_PICKER, x, y, s / 24.0, ink, square)
+        .Eye => draw_art(mut c, ART_EYE, x, y, s / 24.0, ink, square)
+        .EyeOff => draw_art(mut c, ART_EYE_OFF, x, y, s / 24.0, ink, square)
+        .Bin => draw_art(mut c, ART_BIN, x, y, s / 24.0, ink, square)
+        .Up => draw_art(mut c, ART_UP, x, y, s / 24.0, ink, square)
+        .Down => draw_art(mut c, ART_DOWN, x, y, s / 24.0, ink, square)
+        .Less => draw_art(mut c, ART_LESS, x, y, s / 24.0, ink, square)
+        .Mirror => draw_art(mut c, ART_MIRROR, x, y, s / 24.0, ink, square)
+        .TurnLeft => draw_art(mut c, ART_TURN_L, x, y, s / 24.0, ink, square)
+        .TurnRight => draw_art(mut c, ART_TURN_R, x, y, s / 24.0, ink, square)
+        .More => draw_art(mut c, ART_MORE, x, y, s / 24.0, ink, square)
+        .Record => draw_art(mut c, ART_RECORD, x, y, s / 24.0, ink, square)
+        .Pause => draw_art(mut c, ART_PAUSE, x, y, s / 24.0, ink, square)
+        .Resume => draw_art(mut c, ART_RESUME, x, y, s / 24.0, ink, square)
+        .Stop => draw_art(mut c, ART_STOP, x, y, s / 24.0, ink, square)
+        .Save => draw_art(mut c, ART_SAVE, x, y, s / 24.0, ink, square)
+    }
+}
+
+/// Where a drawing goes: its origin and the size of one unit.
+@derive(Copy)
+priv struct Grid { x: f32, y: f32, k: f32 }
+
+priv fn Grid.at(g: Grid, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(g.x + x * g.k, g.y + y * g.k) }
+
+priv fn draw_art(mut c: ui.canvas.Ctx, art: [f32], x: f32, y: f32, k: f32, ink: ui.Color, square: bool) {
+    let g = Grid { x, y, k }
+    let pen = ui.canvas.StrokeStyle { width: 1.9 * k, ink, caps: 1 }
+    let from = g.at(0.0, 0.0)
+    let at = from
+    let i: u64 = 0
+    while i < art.len() {
+        let op = art[i].to_u32()
+        match op {
+            1 => {
+                from = g.at(art[i + 1], art[i + 2])
+                at = from
+                i += 3
+            }
+            2 => {
+                let to = g.at(art[i + 1], art[i + 2])
+                c.line(at, to, pen)
+                at = to
+                i += 3
+            }
+            3 => {
+                let to = g.at(art[i + 5], art[i + 6])
+                c.cubic_bezier(at, g.at(art[i + 1], art[i + 2]), g.at(art[i + 3], art[i + 4]), to, pen)
+                at = to
+                i += 7
+            }
+            4 => {
+                c.line(at, from, pen)
+                at = from
+                i += 1
+            }
+            5 => {
+                c.arc(g.at(art[i + 1], art[i + 2]), art[i + 3] * k, 0.0, TAU, pen)
+                i += 4
+            }
+            6 | 8 => {
+                let r: f32 = if square { 0.0 } else { art[i + 5] }
+                let p = g.at(art[i + 1], art[i + 2])
+                round_box(mut c, Grid { x: p.x, y: p.y, k: 1.0 }, art[i + 3] * k, art[i + 4] * k, r * k, pen, op == 8)
+                i += 6
+            }
+            7 => {
+                let mid = g.at(art[i + 1], art[i + 2])
+                c.line(mid, ui.canvas.Pt.new(mid.x + 0.01, mid.y), ui.canvas.StrokeStyle { width: art[i + 3] * 2.0 * k, ..pen })
+                i += 4
+            }
+            _ => return
+        }
+    }
+}
+
+priv fn round_box(mut c: ui.canvas.Ctx, g: Grid, w: f32, h: f32, r: f32, pen: ui.canvas.StrokeStyle, filled: bool) {
+    if filled {
+        // The middle, and a line around it as thick as the corners are round.
+        let pen = ui.canvas.StrokeStyle { width: std.f32.max(r * 2.0, 0.01), ..pen }
+        c.tri_solid(g.at(r, r), g.at(w - r, r), g.at(w - r, h - r), pen.ink, 0)
+        c.tri_solid(g.at(r, r), g.at(w - r, h - r), g.at(r, h - r), pen.ink, 0)
+        c.line(g.at(r, r), g.at(w - r, r), pen)
+        c.line(g.at(w - r, r), g.at(w - r, h - r), pen)
+        c.line(g.at(w - r, h - r), g.at(r, h - r), pen)
+        c.line(g.at(r, h - r), g.at(r, r), pen)
+        return
+    }
+    c.line(g.at(r, 0.0), g.at(w - r, 0.0), pen)
+    c.line(g.at(w, r), g.at(w, h - r), pen)
+    c.line(g.at(w - r, h), g.at(r, h), pen)
+    c.line(g.at(0.0, h - r), g.at(0.0, r), pen)
+    if r > 0.0 {
+        c.arc(g.at(r, r), r, TAU * 0.5, TAU * 0.75, pen)
+        c.arc(g.at(w - r, r), r, TAU * 0.75, TAU, pen)
+        c.arc(g.at(w - r, h - r), r, 0.0, TAU * 0.25, pen)
+        c.arc(g.at(r, h - r), r, TAU * 0.25, TAU * 0.5, pen)
+    }
+}
+
+priv const TAU: f32 = 6.2831853

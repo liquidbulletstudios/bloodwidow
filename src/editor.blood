@@ -1,0 +1,1120 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The editor: a window with one picture to draw on. The graphics card shows the picture itself,
+/// so moving around in it costs nothing; the marks are painted on a layer above it.
+namespace bloodwidow
+
+/// What an editor asks of the rest of the program. The pictures in here are held by it.
+pub enum Want {
+    Copy { shot: Shot }
+    Save { shot: Shot, version: u64 }
+    Pin { shot: Shot }
+    /// The colour or size to begin with next time.
+    Remember
+    /// Text from and for the clipboard, while typing.
+    CopyText { text: str }
+    PasteText
+    /// A picture, or else text, from the clipboard to put on this one.
+    PasteMark
+    /// Ask for a picture to put on this one.
+    AskPicture
+    /// Read the text or the code in it.
+    Look { shot: Shot }
+    /// Find what is private in it.
+    Hunt { shot: Shot, base: u64 }
+}
+
+/// What the mouse has hold of.
+@derive(Copy, Eq)
+pub enum Grab {
+    No
+    /// The picture is moved: from where on the canvas, and what was in the middle then.
+    Pan { from: Dot, mid: Dot }
+    /// Drawing, moving a mark, cropping; `far` once it was more than a click.
+    Work { from: Dot, far: bool }
+    /// Part of the text being typed is marked.
+    Letters
+}
+
+pub struct Editor {
+    id: u64
+    pane: Pane<EditMsg>
+    bar: Bar = Bar {}
+    view: EditView
+    board: Board
+    /// The pictures without marks: the one that was opened, and what turning made of it. The
+    /// board says which it is about.
+    bases: Vec<Pic>
+    /// Pictures that were put on it.
+    art: Vec<Pic> = []
+    /// The picture after parts of it were pixelated, blurred or erased, and the marks that did
+    /// that; none when there are none.
+    safe: Option<Pic> = .None
+    safe_for: Vec<Mark> = []
+    safe_base: u64 = 0
+    /// Which picture the graphics card has, and how dark the marks on the layer make the rest.
+    shown_base: u64 = 0
+    dark: u32 = 0
+    framed: bool = false
+    /// Which smaller copies the graphics card has, for looking at it from afar.
+    copies: [bool; 8] = [false; 8]
+    layer: Sheet = Sheet {}
+    ground: Sheet = Sheet {}
+    /// Where the picture lies under the title bar, in pixels, and what was painted for.
+    lay: Lay = Lay {}
+    painted: Lay = Lay {}
+    grounded: Lay = Lay {}
+    /// The zoom (pixels on the screen for one of the picture's), what is in the middle, and
+    /// whether both follow the window.
+    z: f32 = 1.0
+    mid: Dot = Dot {}
+    fit: bool = true
+    /// The window in pixels, and its display scale.
+    w: u32 = 0
+    h: u32 = 0
+    scale: f32 = 1.0
+    grab: Grab = .No
+    space: bool = false
+    /// The pointer, in points on the window.
+    pointer: Dot = Dot {}
+    over: bool = false
+    pressed: u64 = 0
+    pressed_at: Dot = Dot {}
+    /// The caret blinks from here on.
+    blink: u64 = 0
+    wants: Vec<Want> = []
+    closed: bool = false
+    trial: bool = false
+}
+
+/// Where pictures go on the graphics card: strips of the layer, strips of the enlarged picture,
+/// then the picture itself and its smaller copies.
+priv const LAYER_SLOT: u32 = 1
+priv const GROUND_SLOT: u32 = 25
+priv const PIC_SLOT: u32 = 49
+priv const ZOOM_LEAST: f32 = 0.02
+priv const ZOOM_MOST: f32 = 32.0
+priv const CARET_HALF: u64 = 530_000_000
+/// The largest picture the graphics card takes.
+priv const CARD_MAX: u32 = 16384
+
+pub fn Editor.new(move pane: Pane<EditMsg>, id: u64, move pic: Pic, k: Look, s: Settings, trial: bool) -> Editor {
+    let board = Board { w: pic.w.to_f32(), h: pic.h.to_f32(), ink: s.ink, stroke: s.stroke, text_size: s.text_size, filled: s.filled }
+    let look = k
+    look.tips = pane.tips
+    Editor { id, pane: move pane, view: EditView { k: look }, board, bases: [move pic], trial }
+}
+
+/// Opens a window with `pic`, as large as the picture needs but no larger than fits.
+pub fn Editor.open(id: u64, move pic: Pic, k: Look, s: Settings, trial: bool) -> Option<Editor> needs { Sys, ui.WindowHost } {
+    if pic.w == 0 { return .None }
+    let d = display_at(.None)
+    // A larger window has larger tools, and those take more of it.
+    let w = EDIT_W
+    let h = EDIT_H
+    for _ in 0..4 {
+        let z = edit_scale(w, h)
+        w = std.f32.max(pic.w.to_f32() / d.scale + AROUND * 2.0 + (RAIL_W + SIDE_W) * z, EDIT_W)
+        h = std.f32.max(pic.h.to_f32() / d.scale + AROUND * 2.0 + TITLE_H + STATUS_H * z, EDIT_H)
+    }
+    let mode = ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: true, tabbed: false, min_w_pt: 960.0, min_h_pt: 640.0 }
+    let .Some(pane) = Pane.open<EditMsg>(EDIT_W, EDIT_H, "Blood Widow Editor", k.p.light, mode) else { return .None }
+    let _ = load_fonts(mut pane.sh)
+    let e = Editor.new(move pane, id, move pic, k, s, trial)
+    hook_pointer(e.pane.window, trial)
+    set_window(mut e.pane, w, h, EDIT_W, EDIT_H)
+    e.hear_all()
+    let _ = e.show()
+    show_window(e.pane)
+    take_keyboard(e.pane.window, trial)
+    .Some(e)
+}
+
+/// The program hears everything through `hear_editor`; before the window shows there is nothing
+/// to miss.
+priv fn Editor.hear_all(mut e: Editor) needs { Win, Proc, ui.WindowHost } {
+    let evs = no_events()
+    let n = ui.poll_live(e.pane.sh.host_handle(), 0, mut evs, std.ffi.CFn<ui.LiveEventCAbi>.null(), 0)
+    for i in 0..n {
+        e.pane.saw(evs[i])
+        e.act(evs[i])
+    }
+}
+
+/// Hears what happened in the window of the editor in box `raw`. While its edge is dragged,
+/// Windows keeps the program inside this call and `live_editor` draws.
+priv fn hear_editor(raw: u64, wait: u64) -> bool needs { Sys, ui.WindowHost } {
+    let host = std.hot.try_with_box_mut<Editor, u64>(raw, { mut e => e.pane.sh.host_handle() }) ?? 0
+    if host == 0 { return false }
+    let evs = no_events()
+    let n = ui.poll_live(host, wait, mut evs, Proc.live_editor(), raw)
+    if n == 0 { return false }
+    let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e =>
+        for i in 0..n {
+            e.pane.saw(evs[i])
+            e.act(evs[i])
+        }
+    })
+    true
+}
+
+/// Windows has the window at a new size: it is drawn at once.
+@c_fn("bloodwidow_live_editor")
+pub fn live_editor(target: u64, ev: ui.engine.HostEvent, raw: u64) -> u64 needs { Win, Proc, ui.WindowHost } {
+    if ev.kind != ui.engine.EV_RESIZE { return 0 }
+    match std.hot.try_box_claim<Editor>(raw) {
+        .Claimed { value } => {
+            let e = move value
+            let mine = e.pane.sh.host_handle() == target
+            if mine {
+                let _ = e.pane.route(mut e.view, ev, draw_editor, on_editor)
+                e.pane.dirty = true
+                // Windows waits for this frame; there is no refresh to wait for.
+                e.pane.ticking = false
+                let _ = e.show()
+            }
+            std.hot.box_put<Editor>(raw, move e)
+            if mine { 1 } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Where the picture is
+// ---------------------------------------------------------------------------
+
+/// The part of the canvas the picture is centred in, in pixels.
+priv fn Editor.room(e: Editor) -> Span {
+    let r = e.view.room()
+    Span { x0: r.x * e.scale, y0: (r.y - TITLE_H) * e.scale, x1: right_of(r) * e.scale, y1: (below(r) - TITLE_H) * e.scale }
+}
+
+priv fn Editor.place(mut e: Editor) {
+    let room = e.room()
+    if e.fit {
+        let all = e.board.shown()
+        // A backdrop is room enough by itself.
+        let pad = (if e.board.framed() { 12.0 } else { AROUND }) * 2.0 * e.scale
+        e.z = std.f32.max(std.f32.min(std.f32.min((room.w() - pad) / all.w(), (room.h() - pad) / all.h()), 1.0), ZOOM_LEAST)
+        e.mid = all.mid()
+    }
+    // On whole pixels, so that it is sharp.
+    e.lay = Lay { x: std.f32.round(room.mid().x - e.mid.x * e.z), y: std.f32.round(room.mid().y - e.mid.y * e.z), z: e.z }
+}
+
+/// Another zoom; what is at `at` on the canvas stays there.
+pub fn Editor.zoom_to(mut e: Editor, z: f32, at: Dot) {
+    let p = e.lay.back(at)
+    let mid = e.room().mid()
+    e.fit = false
+    e.z = std.f32.clamp(z, ZOOM_LEAST, ZOOM_MOST)
+    e.look_at(dot(p.x - (at.x - mid.x) / e.z, p.y - (at.y - mid.y) / e.z))
+}
+
+/// Brings this place of the picture to the middle; some of it always stays in view.
+priv fn Editor.look_at(mut e: Editor, p: Dot) {
+    let all = e.board.shown()
+    e.mid = dot(std.f32.clamp(p.x, all.x0, all.x1), std.f32.clamp(p.y, all.y0, all.y1))
+    e.place()
+}
+
+/// A place on the window, in points, as one on the canvas, in pixels.
+pub fn Editor.on_canvas(e: Editor, p: Dot) -> Dot { dot(p.x * e.scale, (p.y - TITLE_H) * e.scale) }
+
+priv fn Editor.on_picture(e: Editor, p: Dot) -> Dot { e.lay.back(e.on_canvas(p)) }
+
+/// A part of the picture as a rectangle on the window, in points.
+priv fn Editor.on_window(e: Editor, s: Span) -> ui.Rect {
+    let q = e.lay.span(s)
+    box(q.x0 / e.scale, q.y0 / e.scale + TITLE_H, q.w() / e.scale, q.h() / e.scale)
+}
+
+/// How far off a mark a click still counts, in the picture's pixels.
+priv fn Editor.near(e: Editor) -> f32 { 6.0 * e.scale / e.z }
+
+// ---------------------------------------------------------------------------
+// The mouse
+// ---------------------------------------------------------------------------
+
+priv fn Editor.act(mut e: Editor, ev: ui.engine.HostEvent) needs { Win, Proc, ui.WindowHost } {
+    let kind = ev.kind
+    if kind == ui.engine.EV_TICK {
+        // What moves by itself goes by this clock.
+        let _ = e.pane.route(mut e.view, ev, draw_editor, on_editor)
+        return
+    }
+    if kind == ui.engine.EV_QUIT {
+        e.ask()
+        return
+    }
+    let shift = ev.mods & 2 != 0
+    let at = dot(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    if kind == ui.engine.EV_MOVE {
+        // The pointer has left the window.
+        let gone = ev.a == -16 && ev.b == -16
+        if !gone { e.pointer = at }
+        e.over = !gone && !e.view.over_tools(at.x, at.y)
+        e.tell_where()
+        match e.grab {
+            .Pan { from, mid } => e.look_at(dot(mid.x - (at.x - from.x) * e.scale / e.z, mid.y - (at.y - from.y) * e.scale / e.z))
+            .Work { from, far } => {
+                if !far && at.far(from) < 3.0 { return }
+                e.grab = .Work { from, far: true }
+                e.board.motion(e.on_picture(at), shift)
+            }
+            .Letters => { if e.board.typing is .Some(_) { e.caret_to(e.on_picture(at), true) } }
+            .No => { let _ = e.pane.route(mut e.view, ev, draw_editor, on_editor) }
+        }
+        e.point()
+        return
+    }
+    if kind == ui.engine.EV_DOWN {
+        e.pointer = at
+        e.over = !e.view.over_tools(at.x, at.y)
+        // Also when it is beside them: a click there takes the keyboard from a button.
+        let _ = e.pane.route(mut e.view, ev, draw_editor, on_editor)
+        if e.over && e.grab == .No {
+            let button = ui.engine.button_from_mods(ev.mods)
+            if button is .Middle || (button is .Left && e.space) {
+                e.grab = .Pan { from: at, mid: e.mid }
+            } else if button is .Left {
+                e.press(at, shift, ev.t_ns)
+            }
+        }
+        e.obey()
+        e.point()
+        return
+    }
+    if kind == ui.engine.EV_UP {
+        match e.grab {
+            .No => { let _ = e.pane.route(mut e.view, ev, draw_editor, on_editor) }
+            .Work { .. } => {
+                e.board.release()
+                e.read_part()
+            }
+            _ => {}
+        }
+        e.grab = .No
+        e.obey()
+        e.board.settle()
+        e.point()
+        return
+    }
+    if kind == ui.engine.EV_SCROLL {
+        if e.over && ev.b != 0 && e.grab == .No {
+            let steps = std.f32.clamp(wheel_steps(ev.b, e.view.h), -4.0, 4.0)
+            e.zoom_to(e.z * std.f32.pow(1.15, steps), e.on_canvas(e.pointer))
+        }
+        return
+    }
+    if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_KEY_UP {
+        if !e.key(ev) { let _ = e.pane.route(mut e.view, ev, draw_editor, on_editor) }
+        e.obey()
+        if e.grab == .No { e.board.settle() }
+        e.point()
+        return
+    }
+    if kind == ui.engine.EV_BLUR {
+        // Whatever was going on, the mouse button may come up elsewhere.
+        if e.grab is .Work { .. } { e.board.cancel() }
+        e.grab = .No
+        e.space = false
+    }
+    let _ = e.pane.route(mut e.view, ev, draw_editor, on_editor)
+}
+
+/// Says where on the picture the pointer is, and what colour is there.
+priv fn Editor.tell_where(mut e: Editor) {
+    let p = e.on_picture(e.pointer)
+    let x = std.f32.floor(p.x).to_i32()
+    let y = std.f32.floor(p.y).to_i32()
+    let on = e.over && x >= 0 && y >= 0 && x < e.board.w.to_i32() && y < e.board.h.to_i32()
+    let where = if on { "$x, $y" } else { "" }
+    if where == e.view.where { return }
+    e.view.where = where
+    e.view.under = if on && !e.is_changed(p) { .Some(e.bases[e.board.base].at(x.to_u32(), y.to_u32())) } else { .None }
+    e.pane.dirty = true
+}
+
+/// The picture's colour there; hidden parts give what they are hidden under.
+priv fn Editor.colour_at(e: Editor, x: i32, y: i32) -> Rgb {
+    if e.safe is .Some(p) { return p.at(x.to_u32(), y.to_u32()) }
+    e.bases[e.board.base].at(x.to_u32(), y.to_u32())
+}
+
+/// Takes the colour that was clicked, and the tool from before.
+priv fn Editor.take_colour(mut e: Editor) needs { Win } {
+    let .Some(p) = e.board.pick else { return }
+    e.board.pick = .None
+    let x = std.f32.floor(p.x).to_i32()
+    let y = std.f32.floor(p.y).to_i32()
+    if x < 0 || y < 0 || x >= e.board.w.to_i32() || y >= e.board.h.to_i32() { return }
+    if e.is_changed(p) { e.make_safe() }
+    let c = if e.is_changed(p) { e.colour_at(x, y) } else { e.bases[e.board.base].at(x.to_u32(), y.to_u32()) }
+    let back = if e.board.before == .Picker { Tool.Select } else { e.board.before }
+    e.board.take(back)
+    e.board.set_ink(c)
+    e.board.settle()
+}
+
+/// Has the part that was drawn with the reading tool read.
+priv fn Editor.read_part(mut e: Editor) needs { Win } {
+    let .Some(r) = e.board.read else { return }
+    e.board.read = .None
+    e.make_safe()
+    let clear = match e.safe { .Some(p) => p.part(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()), .None => e.bases[e.board.base].part(r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()) }
+    e.wants.push(.Look { shot: Shot.new(move clear) })
+}
+
+/// Has everything looked for that is probably private.
+priv fn Editor.hunt(mut e: Editor) needs { Win } {
+    if e.view.hunting { return }
+    e.board.finish_text()
+    if !e.board.tool.is_low() { e.board.take(.Erase) }
+    e.board.picked = .None
+    // Without what is hidden already.
+    e.make_safe()
+    let p = match e.safe { .Some(p) => p.clone(), .None => e.bases[e.board.base].clone() }
+    e.view.hunting = true
+    e.view.hunted = "Reading the picture…"
+    e.wants.push(.Hunt { shot: Shot.new(move p), base: e.board.base })
+}
+
+/// This was found, or `why` nothing could be.
+pub fn Editor.hunted(mut e: Editor, leaks: [Leak], why: str, base: u64) {
+    e.view.hunting = false
+    e.view.hunted = if why.len() > 0 { why.clone() } else if base != e.board.base {
+        "The picture was turned meanwhile. Try again."
+    } else if leaks.len() == 0 {
+        "Nothing found. It can miss things, so look for yourself too."
+    } else {
+        e.board.erase_all(leaks)
+        "Hidden: ${said_of(leaks)}. It can miss things, so look over the rest."
+    }
+    e.pane.dirty = true
+}
+
+/// Puts a picture on this one, in the middle of what is in view, at most half as large as it.
+pub fn Editor.insert(mut e: Editor, move p: Pic) {
+    if p.w == 0 { return }
+    let z = std.f32.min(std.f32.min(e.board.w * 0.5 / p.w.to_f32(), e.board.h * 0.5 / p.h.to_f32()), 1.0)
+    let w = p.w.to_f32() * z / 2.0
+    let h = p.h.to_f32() * z / 2.0
+    e.art.push(move p)
+    e.board.add(Mark { tool: .Image, a: dot(e.mid.x - w, e.mid.y - h), b: dot(e.mid.x + w, e.mid.y + h), n: (e.art.len() - 1).to_u32() })
+    e.pane.dirty = true
+}
+
+/// Puts text from the clipboard on it.
+pub fn Editor.insert_text(mut e: Editor, text: str) needs { Win } {
+    let t = std.text.trim(std.text.replace(text, "\r", ""))
+    if t.len() == 0 { return }
+    let m = Mark { tool: .Text, ink: e.board.ink, size: e.board.text_size, filled: e.board.plate, alpha: e.board.alpha, text: t.clone(), ems: text_em(t) }
+    let s = m.text_box()
+    m.a = dot(std.f32.max(e.mid.x - s.w() / 2.0, 0.0), std.f32.max(e.mid.y - s.h() / 2.0, 0.0))
+    e.board.add(move m)
+    e.pane.dirty = true
+}
+
+/// Turns the picture with all that is on it. The marks become part of it; undoing brings them
+/// back.
+priv fn Editor.turn(mut e: Editor, how: Turn) needs { Win } {
+    e.board.finish_text()
+    if e.enlarges() { e.make_safe() }
+    let p = e.flat(Backdrop {}).turned(how)
+    let w = p.w.to_f32()
+    let h = p.h.to_f32()
+    e.bases.push(move p)
+    e.board.rebase(e.bases.len() - 1, w, h)
+    e.fit = true
+}
+
+/// The finished picture on this backdrop.
+priv fn Editor.flat(e: Editor, back: Backdrop) -> Pic needs { Win } {
+    // Said twice: giving either of the two a name would copy all of it.
+    if e.safe is .Some(p) { return flatten(e.bases[e.board.base], p, e.art, e.board.marks, e.board.crop, back) }
+    flatten(e.bases[e.board.base], e.bases[e.board.base], e.art, e.board.marks, e.board.crop, back)
+}
+
+/// Something on it shows a part of the picture once more. Only then, and for a colour or text that
+/// is taken from it, does it have to be known what the picture looks like with parts hidden: for a
+/// large one that takes a while.
+priv fn Editor.enlarges(e: Editor) -> bool {
+    for m in e.board.marks { if m.tool == .Loupe && !m.hidden { return true } }
+    false
+}
+
+/// A part that was pixelated, blurred or erased is here.
+priv fn Editor.is_changed(e: Editor, p: Dot) -> bool {
+    for m in e.board.marks { if m.tool.is_low() && !m.hidden && span(m.a, m.b).grown(1.0).has(p) { return true } }
+    false
+}
+
+/// Brings the picture with its hidden parts up to date.
+priv fn Editor.make_safe(mut e: Editor) needs { Win } {
+    let low: Vec<Mark> = []
+    for m in e.board.marks { if m.tool.is_low() && !m.hidden { low.push(m.clone()) } }
+    let same = low.len() == e.safe_for.len() && e.safe_base == e.board.base
+    if same { for i in 0..low.len() { if low[i].tool != e.safe_for[i].tool || low[i].a != e.safe_for[i].a || low[i].b != e.safe_for[i].b || low[i].width != e.safe_for[i].width { same = false } } }
+    if same { return }
+    e.safe = treated(e.bases[e.board.base], low)
+    e.safe_for = low
+    e.safe_base = e.board.base
+    // An enlarged detail may show some of it.
+    for m in e.board.marks { if m.tool == .Loupe { e.board.all = true } }
+}
+
+/// The left button goes down on the canvas.
+priv fn Editor.press(mut e: Editor, at: Dot, shift: bool, t: u64) needs { Win } {
+    let p = e.on_picture(at)
+    let near = e.near()
+    let twice = e.pressed != 0 && t < e.pressed + DOUBLE_CLICK && at.far(e.pressed_at) < 5.0
+    e.pressed = if twice { 0 } else { t }
+    e.pressed_at = at
+    if e.board.typing is .Some(q) {
+        if q.mark.text_box().grown(near).has(p) {
+            // Into the text: the caret goes there, a second click takes the word.
+            e.caret_to(p, shift)
+            if twice { e.whole_word() } else { e.grab = .Letters }
+            return
+        }
+        e.board.finish_text()
+        return
+    }
+    if twice && e.board.tool == .Select {
+        if e.board.find(p, near) is .Some(i) {
+            if e.board.marks[i].tool == .Text {
+                e.board.edit_text(i)
+                e.blink = std.perf.now_ns()
+                return
+            }
+        }
+    }
+    e.board.press(p, near)
+    e.take_colour()
+    e.blink = std.perf.now_ns()
+    // Typing begins with the click; there is nothing to drag then.
+    if e.board.hold != .No { e.grab = .Work { from: at, far: false } }
+}
+
+/// Puts the caret where `p` is; `mark` selects from where it was.
+priv fn Editor.caret_to(mut e: Editor, p: Dot, mark: bool) needs { Win } {
+    let .Some(t) = std.mem.replace(mut e.board.typing, .None) else { return }
+    t.at = t.under(p)
+    if !mark { t.from = t.at }
+    e.board.typing = .Some(t)
+    e.blink = std.perf.now_ns()
+}
+
+priv fn Editor.whole_word(mut e: Editor) {
+    let .Some(t) = std.mem.replace(mut e.board.typing, .None) else { return }
+    let text = t.mark.text
+    let a = t.at
+    let b = t.at
+    while a > 0 && !is_gap(text, a - 1) { a -= 1 }
+    while b < text.len() && !is_gap(text, b) { b += 1 }
+    t.from = a
+    t.at = b
+    e.board.typing = .Some(t)
+}
+
+/// The place in the text nearest to `p`.
+pub fn Typing.under(t: Typing, p: Dot) -> u64 needs { Win } {
+    let text = t.mark.text
+    let row = std.num.max<i32>(std.f32.floor((p.y - t.mark.a.y) / (t.mark.size * LINE_EM)).to_i32(), 0)
+    let start: u64 = 0
+    for _ in 0..row {
+        let end = t.line(start).2
+        if end >= text.len() { break }
+        start = end + 1
+    }
+    let end = t.line(start).2
+    let x = (p.x - t.mark.a.x) / t.mark.size
+    let i = start
+    let left: f32 = 0.0
+    while i < end {
+        let next = std.text.next_grapheme(text, i)
+        let right = text_em(text[start..next])
+        if x < (left + right) / 2.0 { break }
+        left = right
+        i = next
+    }
+    i
+}
+
+/// The pointer's shape for where it is.
+priv fn Editor.point(e: Editor) needs { Win, Proc } {
+    if e.pane.window == 0 { return }
+    let shape: u32 = if e.grab is .Pan { .. } { SIZE_ALL } else if !e.over && e.grab == .No { 0 } else if e.space { HAND } else { match e.board.tool {
+        .Text => BEAM
+        .Select => {
+            let p = e.on_picture(e.pointer)
+            if e.board.typing is .Some(_) { BEAM } else if e.board.handle(p, e.near()) is .Some(_) { CROSS } else if e.board.find(p, e.near()) is .Some(_) { SIZE_ALL } else { ARROW }
+        }
+        _ => if e.board.typing is .Some(_) { BEAM } else { CROSS }
+    } }
+    set_pointer(e.pane.window, shape)
+}
+
+// ---------------------------------------------------------------------------
+// The keyboard
+// ---------------------------------------------------------------------------
+
+/// Does what a key says. False when that is a matter for the buttons.
+priv fn Editor.key(mut e: Editor, ev: ui.engine.HostEvent) -> bool needs { Win, Proc } {
+    let ctrl = ev.mods & 1 != 0
+    let shift = ev.mods & 2 != 0
+    let code = if ev.a >= 97 && ev.a <= 122 { ev.a - 32 } else { ev.a }
+    if ev.kind == ui.engine.EV_KEY_UP {
+        if code == 32 { e.space = false }
+        return false
+    }
+    if e.board.asking {
+        if code == 27 { e.view.asked.push(.Keep) }
+        if code == 13 && e.pane.scene.focused().is_none() { e.view.asked.push(.CopyClose) }
+        return code == 27 || (code == 13 && e.pane.scene.focused().is_none())
+    }
+    // A colour is being typed.
+    if e.pane.scene.focused() == hex_id() { return false }
+    if e.board.typing is .Some(_) {
+        e.blink = std.perf.now_ns()
+        return e.type_key(ev, code, ctrl, shift)
+    }
+    if ev.kind == ui.engine.EV_KEY && ctrl {
+        match code {
+            90 => { if shift { e.board.redo() } else { e.board.undo() } }
+            89 => e.board.redo()
+            83 => e.view.asked.push(.Save)
+            67 => e.view.asked.push(.Copy)
+            48 => e.fit = true
+            49 => e.zoom_to(1.0, e.middle())
+            43 | 61 => e.zoom_to(e.z * 1.25, e.middle())
+            45 => e.zoom_to(e.z / 1.25, e.middle())
+            86 => e.wants.push(.PasteMark)
+            68 => e.board.double()
+            72 => e.view.asked.push(.Hunt)
+            91 => e.board.order(-1)
+            93 => e.board.order(1)
+            _ => return false
+        }
+        return true
+    }
+    if ev.mods & 12 != 0 { return false }
+    // A button that has the keyboard hears the space bar and Enter.
+    let ringed = e.pane.scene.focus_visible()
+    match code {
+        27 => {
+            if e.grab is .Work { .. } {
+                e.board.cancel()
+                e.grab = .No
+            } else if e.board.tool == .Crop && e.board.crop is .Some(_) {
+                e.board.uncrop()
+            } else {
+                e.board.picked = .None
+            }
+            return true
+        }
+        127 | 63272 => {
+            e.board.delete()
+            return true
+        }
+        63232 | 63233 | 63234 | 63235 => {
+            if ringed || e.grab != .No { return false }
+            let by: f32 = if shift { 10.0 } else { 1.0 }
+            return e.board.nudge(if code == 63234 { -by } else if code == 63235 { by } else { 0.0 }, if code == 63232 { -by } else if code == 63233 { by } else { 0.0 })
+        }
+        32 => {
+            if ringed { return false }
+            e.space = true
+            return true
+        }
+        _ => {}
+    }
+    if ev.kind != ui.engine.EV_TEXT || e.grab != .No { return false }
+    // Brackets and digits by what they are, letters by their key.
+    match ev.b {
+        91 => {
+            e.board.set_size(e.board.size_now() - e.size_step())
+            return true
+        }
+        93 => {
+            e.board.set_size(e.board.size_now() + e.size_step())
+            return true
+        }
+        49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 => {
+            e.board.set_ink(INKS[(ev.b - 49).to_u64()])
+            return true
+        }
+        _ => {}
+    }
+    if code == 70 {
+        e.board.set_filled(!e.board.filled_now())
+        return true
+    }
+    for t in TOOLS {
+        if t.key().byte(0).to_i32() == code {
+            e.board.take(t)
+            return true
+        }
+    }
+    false
+}
+
+/// How much one press of a bracket changes.
+priv fn Editor.size_step(e: Editor) -> f32 { match e.board.subject() { .Text => 4.0, .Loupe => 0.5, _ => 1.0 } }
+
+/// A key while a text is typed.
+priv fn Editor.type_key(mut e: Editor, ev: ui.engine.HostEvent, code: i32, ctrl: bool, shift: bool) -> bool needs { Win } {
+    let .Some(t) = std.mem.replace(mut e.board.typing, .None) else { return false }
+    let before = t.mark.text_box().grown(t.mark.size)
+    let was = t.mark.text.clone()
+    let ends = false
+    let used = true
+    if ev.kind == ui.engine.EV_TEXT {
+        if ev.b >= 32 && ev.b != 127 { t.put(letter(ev.b)) }
+    } else if code == 32 && ev.mods & 13 == 0 {
+        // The space bar comes as a key.
+        t.put(" ")
+    } else if code == 13 && shift {
+        t.put("\n")
+    } else if code == 13 || code == 27 {
+        ends = true
+    } else if ctrl && code == 65 {
+        t.from = 0
+        t.at = t.mark.text.len()
+    } else if ctrl && (code == 67 || code == 88) {
+        let m = t.marked()
+        if m.0 != m.1 { e.wants.push(.CopyText { text: t.mark.text[m.0..m.1].clone() }) }
+        if code == 88 && m.0 != m.1 { t.put("") }
+    } else if ctrl && code == 86 {
+        e.wants.push(.PasteText)
+    } else if ctrl && code == 83 {
+        e.view.asked.push(.Save)
+    } else {
+        used = t.key(code, ctrl, shift)
+    }
+    if t.mark.text != was {
+        t.mark.ems = text_em(t.mark.text)
+        e.board.spoil(before)
+        e.board.spoil(t.mark.text_box().grown(t.mark.size))
+    }
+    e.board.typing = .Some(t)
+    if ends { e.board.finish_text() }
+    used
+}
+
+/// What the clipboard had for `PasteText`.
+pub fn Editor.pasted(mut e: Editor, text: str) needs { Win } {
+    let .Some(t) = std.mem.replace(mut e.board.typing, .None) else { return }
+    e.board.spoil(t.mark.text_box().grown(t.mark.size))
+    t.put(std.text.replace(text, "\r", ""))
+    t.mark.ems = text_em(t.mark.text)
+    e.board.spoil(t.mark.text_box().grown(t.mark.size))
+    e.board.typing = .Some(t)
+    e.pane.dirty = true
+}
+
+/// A character by its number.
+priv fn letter(n: i32) -> str {
+    let c = n.to_u32()
+    let out: Vec<u8> = []
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xC0 | c >> 6).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | c >> 12).to_u8())
+        out.push((0x80 | c >> 6 & 63).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    } else {
+        out.push((0xF0 | c >> 18).to_u8())
+        out.push((0x80 | c >> 12 & 63).to_u8())
+        out.push((0x80 | c >> 6 & 63).to_u8())
+        out.push((0x80 | c & 63).to_u8())
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The middle of the canvas.
+pub fn Editor.middle(e: Editor) -> Dot {
+    e.room().mid()
+}
+
+// ---------------------------------------------------------------------------
+// What was asked for
+// ---------------------------------------------------------------------------
+
+/// Does what the buttons were pressed for.
+priv fn Editor.obey(mut e: Editor) needs { Win, Proc } {
+    let list = std.mem.replace(mut e.view.asked, [])
+    for m in move list {
+        match move m {
+            .Undo => e.board.undo()
+            .Redo => e.board.redo()
+            .Pin => {
+                let s = e.result()
+                e.wants.push(.Pin { shot: s })
+            }
+            .Save => {
+                let s = e.result()
+                e.wants.push(.Save { shot: s, version: e.board.state })
+            }
+            .Copy => e.hand_over()
+            .Take { tool } => {
+                e.board.take(tool)
+                if !e.view.hunting { e.view.hunted = "" }
+            }
+            .Hunt => e.hunt()
+            .Ink { c } => e.board.set_ink(c)
+            .Hex { text } => {
+                e.view.hex = text.clone()
+                if rgb_of(text) is .Some(c) { e.board.set_ink(c) }
+            }
+            .Leave => {}
+            .Style { filled } => e.board.set_filled(filled)
+            .Alpha { to, done } => {
+                e.board.set_alpha(std.f32.clamp(std.f32.round(to * 2.55), 0.0, 255.0).to_u8())
+                if done { e.board.settle() }
+            }
+            .Size { to, done } => {
+                if to != e.board.size_now() { e.board.set_size(to) }
+                if done { e.board.settle() }
+            }
+            .Uncrop => e.board.uncrop()
+            .Fit => e.fit = true
+            .Actual => e.zoom_to(1.0, e.middle())
+            .Closer => e.zoom_to(e.z * 1.25, e.middle())
+            .Farther => e.zoom_to(e.z / 1.25, e.middle())
+            .Turn { how } => e.turn(how)
+            .AddPicture => e.wants.push(.AskPicture)
+            .Choose { i } => e.board.choose(i)
+            .Hide { i } => e.board.hide(i)
+            .Delete => e.board.delete()
+            .Double => e.board.double()
+            .Raise => e.board.order(1)
+            .Lower => e.board.order(-1)
+            .Back { kind } => {
+                let c = e.board.ink_now()
+                e.board.set_back(Backdrop { kind, own: if kind == BACK_OWN { c } else { e.board.back.own }, ..e.board.back })
+            }
+            .BackRoom { to, done } => {
+                e.board.set_back(Backdrop { room: to, ..e.board.back })
+                if done { e.board.settle() }
+            }
+            .BackRound { to, done } => {
+                e.board.set_back(Backdrop { round: to, ..e.board.back })
+                if done { e.board.settle() }
+            }
+            .BackShadow => e.board.set_back(Backdrop { shadow: !e.board.back.shadow, ..e.board.back })
+            .CopyClose => {
+                e.hand_over()
+                e.closed = true
+            }
+            .Discard => e.closed = true
+            .Keep => e.board.asking = false
+        }
+    }
+    if e.board.changed && !e.board.restyling {
+        e.board.changed = false
+        e.wants.push(.Remember)
+    }
+}
+
+/// A colour as it is typed: six digits, with or without a # before them.
+priv fn rgb_of(text: str) -> Option<Rgb> {
+    let t = std.text.trim(text)
+    let from: u64 = if t.starts_with("#") { 1 } else { 0 }
+    if t.len() != from + 6 { return .None }
+    let v: u32 = 0
+    for i in from..t.len() {
+        let b = t.byte(i).to_u32()
+        let d: u32 = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { return .None }
+        v = v << 4 | d
+    }
+    .Some(rgb((v >> 16).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()))
+}
+
+/// The picture with everything on it, as far as it is kept.
+pub fn Editor.result(mut e: Editor) -> Shot needs { Win } {
+    e.board.finish_text()
+    if e.enlarges() { e.make_safe() }
+    let p = e.flat(e.board.back)
+    Shot.new(move p)
+}
+
+priv fn Editor.hand_over(mut e: Editor) needs { Win } {
+    let s = e.result()
+    e.wants.push(.Copy { shot: s })
+    e.board.saved(e.board.state)
+}
+
+/// This version of the picture has been written to a file.
+pub fn Editor.saved(mut e: Editor, version: u64) {
+    e.board.saved(version)
+    e.pane.dirty = true
+}
+
+/// The window is to close: at once, or after the question when there is work to lose.
+pub fn Editor.ask(mut e: Editor) needs { Win } {
+    e.grab = .No
+    if !e.board.ask_close() {
+        e.closed = true
+        return
+    }
+    e.pane.dirty = true
+    // It can't be answered while the window is minimised.
+    if Win.minimised(e.pane.window) != 0 { let _ = Win.show(e.pane.window, 9) }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// Draws what changed. Gives the time of the next change that comes by itself, 0 for none.
+pub fn Editor.show(mut e: Editor) -> u64 needs { Win, Proc, ui.WindowHost } {
+    // Nothing can be drawn before the display has taken the last frame.
+    if e.pane.ticking && !e.pane.ticked { return 0 }
+    if e.pane.window != 0 && Win.minimised(e.pane.window) != 0 { return 0 }
+    let size = e.pane.sh.pixel_size()
+    if size.w < 64 || size.h < 64 { return 0 }
+    let now = std.perf.now_ns()
+    let scale = e.pane.scale()
+    if size.w != e.w || size.h != e.h || scale != e.scale {
+        e.w = size.w
+        e.h = size.h
+        e.scale = scale
+        e.pane.at_scale(scale)
+        e.view.px = 1.0 / scale
+        e.view.w = size.w.to_f32() / scale
+        e.view.h = size.h.to_f32() / scale
+        e.view.z = edit_scale(e.view.w, e.view.h)
+        e.pane.dirty = true
+    }
+    let tip = e.pane.tip(now)
+    let caret = e.blinked(now)
+    if e.bar.watch(e.pane.window) { e.pane.dirty = true }
+    if e.pane.dirty || e.grab != .No {
+        e.place()
+        e.paint()
+        e.describe()
+    }
+    let _ = e.pane.draw(e.view, e.grab != .No, draw_editor)
+    let takes: Vec<ui.Rect> = []
+    for id in [history_id(), result_id()] { if e.pane.scene.rect_of(id) is .Some(r) { takes.push(r) } }
+    e.bar.tell(mut e.pane, e.view.k.p.light, takes)
+    if e.pane.dirty { let _ = e.pane.draw(e.view, false, draw_editor) }
+    sooner(tip, caret)
+}
+
+/// Turns the caret on and off. Gives the time it does so next.
+priv fn Editor.blinked(mut e: Editor, now: u64) -> u64 {
+    if e.board.typing is .None { return 0 }
+    let n = (now - std.num.min<u64>(e.blink, now)) / CARET_HALF
+    let on = n % 2 == 0
+    if on != (e.view.caret is .Some(_)) { e.pane.dirty = true }
+    e.view.blink = !on
+    e.blink + (n + 1) * CARET_HALF
+}
+
+/// Brings the pictures up to date: the base in the size it is looked at, and the marks.
+priv fn Editor.paint(mut e: Editor) needs { Win, ui.WindowHost } {
+    if e.shown_base != e.board.base {
+        e.shown_base = e.board.base
+        e.copies = [false; 8]
+        e.grounded = Lay { z: 0.0 }
+        e.board.all = true
+    }
+    let n = e.board.base
+    let canvas_w = e.w
+    let top = std.f32.round(TITLE_H * e.scale).to_u32()
+    let canvas_h = std.num.max<u32>(e.h, top + 1) - top
+    let large = std.num.max<u32>(e.bases[n].w, e.bases[n].h)
+    // How often it is halved: the graphics card looks at four pixels for one, no more.
+    let level: u64 = 0
+    while level < 7 && (e.z * (1u32 << level.to_u32()).to_f32() < 0.5 || large >> level.to_u32() > CARD_MAX) { level += 1 }
+    let close = e.z >= 2.0 || (level > 0 && e.z * (1u32 << level.to_u32()).to_f32() > 1.01)
+    if close {
+        if e.ground.shape(canvas_w, canvas_h) || e.grounded != e.lay {
+            e.grounded = e.lay
+            e.ground.enlarge(e.bases[n], e.lay)
+            let _ = e.ground.send(mut e.pane.sh, GROUND_SLOT)
+            e.view.ground = e.ground.placed(GROUND_SLOT, 0.0, TITLE_H, 1.0 / e.scale)
+        }
+    } else {
+        e.view.ground = []
+        // The next look from close by paints afresh.
+        e.grounded = Lay { z: 0.0 }
+        let .Some(slot) = ui.ExternalSlot.new(PIC_SLOT + level.to_u32()) else { return }
+        if !e.copies[level] {
+            e.copies[level] = if level == 0 {
+                e.pane.sh.upload_external(slot, e.bases[n].px, e.bases[n].w.to_u64(), e.bases[n].h.to_u64(), .Bgra8)
+            } else {
+                let p = e.bases[n].sized_clear(std.num.max<u32>(e.bases[n].w >> level.to_u32(), 1), std.num.max<u32>(e.bases[n].h >> level.to_u32(), 1))
+                e.pane.sh.upload_external(slot, p.px, p.w.to_u64(), p.h.to_u64(), .Bgra8)
+            }
+        }
+        e.view.pic = ui.ImageId.external(slot)
+    }
+    e.paint_marks(canvas_w, canvas_h)
+}
+
+priv fn Editor.paint_marks(mut e: Editor, w: u32, h: u32) needs { Win, ui.WindowHost } {
+    if e.enlarges() { e.make_safe() }
+    let framed = e.board.framed()
+    let some = e.board.marks.len() > 0 || e.board.drawing is .Some(_) || e.board.typing is .Some(_) || framed
+    // The first spotlight and the last one change all of the picture.
+    let list = e.board.marks.clone()
+    if e.board.drawing is .Some(m) { list.push(m.clone()) }
+    let dark: u32 = 0
+    for m in list { if m.tool == .Spot && !m.hidden { dark = std.num.max<u32>(dark, m.alpha.to_u32() + 1) } }
+    let all = e.board.all || e.painted != e.lay || e.layer.w != w || e.layer.h != h || dark != e.dark || framed != e.framed
+    let part = e.board.spoiled
+    e.dark = dark
+    e.framed = framed
+    e.board.all = false
+    e.board.spoiled = .None
+    e.painted = e.lay
+    if !some && e.layer.w == 0 { return }
+    let _ = e.layer.shape(w, h)
+    e.layer.behind = .Some(e.view.k.p.bg)
+    let l = e.lay
+    // Beyond the picture there is nothing to keep, so nothing shows there either; and what is
+    // under the panels can't be seen.
+    let whole = Span { x1: e.board.w, y1: e.board.h }
+    if framed { whole = whole.around(e.board.shown()) }
+    let paper: Option<Area> = match l.span(whole).pixels().overlap(e.layer.all()) { .Some(p) => p.overlap(e.room().pixels()), .None => .None }
+    let where: Option<Area> = if all {
+        e.layer.clean()
+        paper
+    } else if part is .Some(s) {
+        let a = l.span(s).grown(3.0).pixels()
+        e.layer.wipe(a)
+        match paper { .Some(p) => p.overlap(a), .None => .None }
+    } else {
+        .None
+    }
+    if where is .Some(clip) {
+        // A text that is being changed is painted as it is typed.
+        if e.board.typing is .Some(t) {
+            if t.of is .Some(i) { list[i].hidden = true }
+            list.push(t.mark.clone())
+        }
+        // Said twice: giving either picture a name would copy all of it, for every frame.
+        if e.safe is .Some(p) { paint_all(mut e.layer, e.bases[e.board.base], p, e.art, list, l, clip) } else { paint_all(mut e.layer, e.bases[e.board.base], e.bases[e.board.base], e.art, list, l, clip) }
+        if framed { paint_matte(mut e.layer, l, e.board.kept_part(), e.board.back, .Some(e.view.k.p.bg), clip) }
+    }
+    if e.layer.send(mut e.pane.sh, LAYER_SLOT) { e.view.layer = e.layer.placed(LAYER_SLOT, 0.0, TITLE_H, 1.0 / e.scale) }
+}
+
+/// Says everything else that is drawn.
+priv fn Editor.describe(mut e: Editor) needs { Win } {
+    e.view.paper = e.on_window(Span { x1: e.board.w, y1: e.board.h })
+    let kept = e.board.kept_part()
+    let pad = if e.board.back.kind > 0 { e.board.back.pad(kept.w(), kept.h()) * 2.0 } else { 0.0 }
+    e.view.dims = "${(kept.w() + pad).to_i32()} × ${(kept.h() + pad).to_i32()}"
+    e.view.framed = e.board.framed()
+    e.view.crop = if e.board.crop is .Some(_) && !e.view.framed { .Some(e.on_window(kept)) } else { .None }
+    e.view.crop_says = if e.board.hold is .Crop { .. } { "${kept.w().to_i32()} × ${kept.h().to_i32()}" } else { "" }
+    e.view.picked = e.board.picked
+    e.view.higher = e.board.can_order(1)
+    e.view.lower = e.board.can_order(-1)
+    e.view.back = e.board.back
+    e.view.alpha = e.board.alpha_now()
+    let rows: Vec<LayerRow> = []
+    for m in e.board.marks { rows.push(LayerRow { icon: m.tool.icon(), name: m.title(), hidden: m.hidden }) }
+    e.view.layers = rows
+    e.view.undo = e.board.done.len() > 0 || e.board.typing is .Some(_)
+    e.view.redo = e.board.undone.len() > 0
+    e.view.tool = e.board.tool
+    e.view.subject = e.board.subject()
+    e.view.ink = e.board.ink_now()
+    e.view.size = e.board.size_now()
+    e.view.filled = e.board.filled_now() && e.view.subject.styles() is .Some(_)
+    if e.pane.scene.focused() != hex_id() { e.view.hex = hex(e.view.ink) }
+    e.view.fit = e.fit
+    e.view.percent = std.f32.round(e.z * 100.0).to_i32()
+    e.view.asking = e.board.asking
+    e.view.buttons = e.bar.looks
+    e.view.frame = .None
+    e.view.outline = .None
+    e.view.handles = []
+    let shown: Option<Mark> = if e.board.drawing is .Some(m) { if m.is_box() && m.tool != .Rect && m.tool != .Ellipse { .Some(m.clone()) } else { .None } } else { .None }
+    if shown is .Some(m) { e.view.outline = .Some(e.on_window(span(m.a, m.b))) }
+    if e.board.picked is .Some(i) {
+        let m = e.board.marks[i].clone()
+        for p in m.handles() {
+            let q = e.on_window(span(p, p))
+            e.view.handles.push(dot(q.x, q.y))
+        }
+        if m.is_box() { e.view.outline = .Some(e.on_window(span(m.a, m.b))) }
+        if e.view.handles.len() == 0 { e.view.frame = .Some(e.on_window(m.bounds())) }
+    }
+    e.view.typing = .None
+    e.view.marked = []
+    e.view.caret = .None
+    let .Some(t) = e.board.typing else { return }
+    let m = t.mark.clone()
+    let tall = m.size * LINE_EM
+    e.view.typing = .Some(e.on_window(m.text_box()))
+    let l = t.line(t.at)
+    let x = m.a.x + text_em(m.text[l.1..t.at]) * m.size
+    let y = m.a.y + l.0.to_f32() * tall
+    let r = e.on_window(Span { x0: x, y0: y, x1: x, y1: y + tall })
+    if !e.view.blink { e.view.caret = .Some(box(std.f32.round(r.x * e.scale) / e.scale - 0.5, r.y, std.f32.max(std.f32.round(m.size * e.z * 0.07) / e.scale, 1.5), r.h)) }
+    let q = t.marked()
+    if q.0 == q.1 { return }
+    // One bar for every line that is in it.
+    let start: u64 = 0
+    let row: f32 = 0.0
+    loop {
+        let end = t.line(start).2
+        let a = std.num.max<u64>(q.0, start)
+        let b = std.num.min<u64>(q.1, end)
+        if a <= end && b >= start && a <= b {
+            let x0 = m.a.x + text_em(m.text[start..a]) * m.size
+            let x1 = m.a.x + text_em(m.text[start..b]) * m.size
+            // A line that is empty, or marked to beyond its end, shows that.
+            let more: f32 = if q.1 > end { m.size * 0.3 } else { 0.0 }
+            e.view.marked.push(e.on_window(Span { x0, y0: m.a.y + row * tall, x1: x1 + more, y1: m.a.y + (row + 1.0) * tall }))
+        }
+        if end >= m.text.len() { break }
+        start = end + 1
+        row += 1.0
+    }
+}
+
+pub fn Editor.dress(mut e: Editor, k: Look) needs { ui.WindowHost } {
+    e.view.k = k
+    e.view.k.tips = e.pane.tips
+    let _ = e.pane.sh.set_theme(if k.p.light { .Light } else { .Dark })
+    e.board.all = true
+    e.pane.dirty = true
+}
+
+pub fn Editor.close(mut e: Editor) needs { Win, Proc, ui.WindowHost } {
+    if e.pane.window != 0 { let _ = Win.show(e.pane.window, 0) }
+    for w in move std.mem.replace(mut e.wants, []) {
+        match move w {
+            .Copy { shot } | .Pin { shot } => {
+                let s = shot
+                s.drop()
+            }
+            .Save { shot, version: _ } => {
+                let s = shot
+                s.drop()
+            }
+            .Look { shot } => {
+                let s = shot
+                s.drop()
+            }
+            _ => {}
+        }
+    }
+    e.pane.close()
+}
+
+test "colours can be typed" {
+    assert rgb_of("#EC202D") == .Some(RED) && rgb_of(" ec202d ") == .Some(RED) && rgb_of("#EC202") is .None && rgb_of("#GG0000") is .None
+}

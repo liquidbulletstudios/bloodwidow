@@ -1,0 +1,183 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The magnifier on Windows' own pointer.
+///
+/// Windows moves its pointer ahead of everything a program draws, so a magnifier drawn in the
+/// window trails behind it, by a refresh or two. Here it is part of the pointer's own picture
+/// instead: Windows' shape with the magnifier beside it, made anew whenever what it shows has
+/// changed (see win/pointer_win.c). Where it is can't differ from where the mouse is.
+namespace bloodwidow
+
+/// One of Windows' pointer shapes at one size, as `Proc.pointer_look` gives it. Not there: `w` is 0.
+priv struct Shape { id: u32 = 0, size: u32 = 0, w: u32 = 0, h: u32 = 0, hx: u32 = 0, hy: u32 = 0, px: Vec<u8> = [] }
+
+/// What is drawn for the pointer's picture.
+priv struct Riding { k: Look, z: f32, m: LensSize, x: f32, y: f32, view: LensView }
+
+priv fn draw_riding(r: Riding, mut v: ui.View<StageMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_lens_at(mut v, r.k, r.m, r.z, r.x, r.y, r.view) }
+}
+
+/// What a graphics card lays over the screen itself, with most of them: a pointer of up to this
+/// many pixels. A larger one Windows draws into the screen's picture, one refresh later.
+priv const HARD: u32 = 256
+
+/// Where things are in the pointer's picture.
+@derive(Copy)
+pub struct RideSize {
+    w: u32
+    h: u32
+    /// The hot spot.
+    hx: u32
+    hy: u32
+    /// The magnifier's top left corner.
+    x: f32
+    y: f32
+    /// How many rows fade out at the bottom, or the top.
+    fade: u32
+    fade_top: bool
+}
+
+/// Lays out a picture for a magnifier of `m` beside a shape that reaches `near` pixels from its
+/// hot spot at most, to the left of it and above it if `turned` says so.
+pub fn ride_size(m: LensSize, z: f32, near: u32, turned: (bool, bool)) -> RideSize {
+    // Room for the shadow, which lies a little lower than what casts it.
+    let shadow = std.f32.ceil(32.0 * z)
+    let below = shadow + std.f32.ceil(6.0 * z)
+    let by = std.f32.max(near.to_f32(), std.f32.ceil(below - m.off)).to_u32()
+    let tall = m.side + m.gap + m.card
+    let w = std.f32.ceil(by.to_f32() + m.off + m.side + shadow).to_u32()
+    let full = std.f32.ceil(by.to_f32() + m.off + tall + below).to_u32()
+    // Where only the thin end of the shadow is too much for the graphics card, that fades out
+    // a little earlier.
+    let least = std.f32.ceil(16.0 * z).to_u32()
+    let h = if w <= HARD && full > HARD && full - HARD + least <= below.to_u32() { HARD } else { full }
+    let fade = if h < full { std.f32.ceil(10.0 * z).to_u32() } else { 0 }
+    let hx = if turned.0 { w - by } else { by }
+    let hy = if turned.1 { h - by } else { by }
+    RideSize {
+        w, h, hx, hy, fade, fade_top: turned.1
+        x: if turned.0 { hx.to_f32() - m.off - m.side } else { hx.to_f32() + m.off }
+        y: if turned.1 { hy.to_f32() - m.off - tall } else { hy.to_f32() + m.off }
+    }
+}
+
+test "the pointer's picture fits what a graphics card lays over the screen" {
+    let m = lens_size(135.0, 1.0)
+    let a = ride_size(m, 1.0, 16, (false, false))
+    assert a.w == 211 && a.h == 256 && a.hx == 16 && a.hy == 16 && a.x == 38.0 && a.y == 38.0 && a.fade == 10 && !a.fade_top
+    let b = ride_size(m, 1.0, 16, (true, true))
+    assert b.w == 211 && b.h == 256 && b.hx == 195 && b.hy == 240 && b.x == 32.0 && b.y == 17.0 && b.fade_top
+    // At a larger scale it doesn't, and nothing is cut.
+    let c = ride_size(lens_size(210.0, 1.5), 1.5, 24, (false, false))
+    assert c.h > 256 && c.fade == 0
+}
+
+pub struct Rider {
+    /// Draws the picture, off screen.
+    pane: Pane<StageMsg>
+    /// Its size (0: there is none yet) and whether it is for the light look.
+    w: u32 = 0
+    h: u32 = 0
+    light: bool = false
+    px: Vec<u8> = []
+    /// What the screen shows under each pixel of Windows' shape (blue, green, red, nothing).
+    under: Vec<u8> = []
+    shapes: Vec<Shape> = []
+    /// The pointer that is up (0: Windows' own), the shape in it and what it was made from.
+    cursor: u64 = 0
+    shape: u32 = 0
+    mark: u64 = 0
+    /// How long the last one took: the window, drawing, reading it back, and Windows (for tests).
+    took: [u64; 4] = [0; 4]
+}
+
+pub fn Rider.new() -> Rider needs { ui.WindowHost } { Rider { pane: Pane.none<StageMsg>() } }
+
+/// The user may have chosen other pointers since the last capture.
+pub fn Rider.forget(mut r: Rider) { r.shapes = [] }
+
+/// Which of `shapes` is Windows' shape `id` at `size` pixels; it is looked up if need be. None if
+/// Windows doesn't say what it looks like.
+pub fn Rider.shape_of(mut r: Rider, id: u32, size: u32) -> Option<u64> needs { Proc } {
+    for i in 0..r.shapes.len() {
+        if r.shapes[i].id == id && r.shapes[i].size == size { return if r.shapes[i].w == 0 { .None } else { .Some(i) } }
+    }
+    let side = std.num.max<u32>(size * 2, 128).to_u64()
+    let s = Shape { id, size, px: std.Vec.zeroed_u8(side * side * 4) }
+    let room = (side * side * 4).to_u32()
+    let got = Proc.pointer_look(id, size, mut s.px, room)
+    s.hx = got & 255
+    s.hy = (got >> 8) & 255
+    s.w = (got >> 16) & 255
+    s.h = got >> 24
+    let found = s.w != 0
+    r.shapes.push(move s)
+    if found { .Some(r.shapes.len() - 1) } else { .None }
+}
+
+/// How far the shape reaches from its hot spot at most.
+pub fn Rider.reach(r: Rider, i: u64) -> u32 {
+    let hx = r.shapes[i].hx
+    let hy = r.shapes[i].hy
+    std.num.max<u32>(std.num.max<u32>(hx, r.shapes[i].w - hx), std.num.max<u32>(hy, r.shapes[i].h - hy))
+}
+
+/// Has a window of `w` by `h` pixels to draw in.
+priv fn Rider.fit(mut r: Rider, w: u32, h: u32, light: bool) -> bool needs { Sys, ui.WindowHost } {
+    if r.w == w && r.h == h && r.light == light { return true }
+    if r.w != 0 { r.pane.close() }
+    r.w = 0
+    let .Some(p) = Pane.open<StageMsg>(w.to_f32(), h.to_f32(), "pointer", light, .Headless { scale: .Scale1x }) else { return false }
+    let _ = load_fonts(mut p.sh)
+    if Proc.see_through(p.sh.host_handle()) == 0 {
+        p.close()
+        return false
+    }
+    r.pane = move p
+    r.w = w
+    r.h = h
+    r.light = light
+    r.px = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    true
+}
+
+/// Makes a pointer of Windows' shape `i` with the magnifier `l` beside it, which shows `view`.
+/// `under` says what the screen shows under the shape. Gives the pointer, or 0; `keep` is told
+/// once Windows has it.
+pub fn Rider.make(mut r: Rider, k: Look, z: f32, l: Lens, view: LensView, turned: (bool, bool), i: u64) -> u64 needs { Sys, ui.WindowHost } {
+    let m = lens_size(l.side.to_f32(), z)
+    let at = ride_size(m, z, r.reach(i), turned)
+    let t0 = std.perf.now_ns()
+    if !r.fit(at.w, at.h, k.p.light) { return 0 }
+    let t1 = std.perf.now_ns()
+    let side = l.side.to_u64()
+    let .Some(slot) = ui.ExternalSlot.new(1) else { return 0 }
+    if !r.pane.sh.upload_external(slot, l.px, side, side, .Rgba8) { return 0 }
+    let look = k
+    look.tips = r.pane.tips
+    let what = Riding { k: look, z, m, x: at.x, y: at.y, view }
+    // A window's first frame finds out how large things are.
+    for _ in 0..(if r.pane.frames == 0 { 2u32 } else { 1u32 }) {
+        r.pane.dirty = true
+        let _ = r.pane.draw(what, false, draw_riding)
+    }
+    let t2 = std.perf.now_ns()
+    if r.pane.sh.read_pixels(mut r.px) != r.px.len() { return 0 }
+    let t3 = std.perf.now_ns()
+    r.took = [t1 - t0, t2 - t1, t3 - t2, 0]
+    let made = Proc.pointer_ride(mut r.px, at.w * 4, at.w, at.h, at.hx, at.hy, at.fade, if at.fade_top { 1 } else { 0 }, r.shapes[i].px, r.shapes[i].w, r.shapes[i].h, r.shapes[i].hx, r.shapes[i].hy, r.under)
+    r.took[3] = std.perf.now_ns() - t3
+    made
+}
+
+/// Windows shows `c` now (0: one of its own): the one before can go.
+pub fn Rider.keep(mut r: Rider, c: u64, shape: u32, mark: u64) needs { Proc } {
+    if r.cursor != 0 && r.cursor != c { Proc.pointer_drop(r.cursor) }
+    r.cursor = c
+    r.shape = shape
+    r.mark = mark
+}
+
+@overflow(wrap)
+priv fn stirred(h: u64, v: u64) -> u64 { (h ^ v) * 0x100000001B3 }

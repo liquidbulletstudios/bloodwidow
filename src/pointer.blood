@@ -1,0 +1,49 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The pointer of a capture. Windows moves its own one ahead of everything a program draws, so the
+/// magnifier and the lines would always trail behind it. Drawn in the same frame as they are, it
+/// can't be anywhere else than they say.
+namespace bloodwidow
+
+/// Half as large as the pointer's drawing, in points; the pixel it points at is in the middle.
+priv const POINTER_HALF: f32 = 15.0
+
+/// Draws the pointer of this shape over the pixel `p`.
+priv fn draw_pointer(mut v: ui.View<StageMsg>, p: ui.Rect, z: f32, shape: u32) {
+    let side = std.f32.round(POINTER_HALF * z) * 2.0 + p.w
+    put(mut v, "pointer", box(p.x + (p.w - side) / 2.0, p.y + (p.h - side) / 2.0, side, side), ui.StyleId.none()) { mut v =>
+        v.canvas_static("p", ui.Size { w: side, h: side }) { mut c =>
+            // Black around white: it shows on anything.
+            let thin = std.f32.max(std.f32.round(z), 1.0)
+            pointer_lines(mut c, side / 2.0, z, shape, ui.canvas.StrokeStyle { width: thin * 3.0, ink: ink(BLACK), caps: 1 })
+            pointer_lines(mut c, side / 2.0, z, shape, ui.canvas.StrokeStyle { width: thin, ink: ink(WHITE), caps: 1 })
+        }
+    }
+}
+
+priv fn pointer_lines(mut c: ui.canvas.Ctx, mid: f32, z: f32, shape: u32, pen: ui.canvas.StrokeStyle) {
+    let g = (mid, z)
+    match shape {
+        // Open in the middle, where the pixel is that counts.
+        CROSS => for d in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] { c.line(from_mid(g, d.0 * 4.0, d.1 * 4.0), from_mid(g, d.0 * 13.0, d.1 * 13.0), pen) }
+        SIZE_WE => two_ways(mut c, g, 1.0, 0.0, 10.0, 4.0, pen)
+        SIZE_NS => two_ways(mut c, g, 0.0, 1.0, 10.0, 4.0, pen)
+        SIZE_NWSE => two_ways(mut c, g, 0.7071, 0.7071, 10.0, 4.0, pen)
+        SIZE_NESW => two_ways(mut c, g, 0.7071, -0.7071, 10.0, 4.0, pen)
+        _ => {
+            two_ways(mut c, g, 1.0, 0.0, 11.0, 3.0, pen)
+            two_ways(mut c, g, 0.0, 1.0, 11.0, 3.0, pen)
+        }
+    }
+}
+
+/// `x`, `y` points from the middle; `g` is where that is, and how large a point.
+priv fn from_mid(g: (f32, f32), x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(g.0 + x * g.1, g.0 + y * g.1) }
+
+/// A line along `x`, `y` with a head of `head` at both ends.
+priv fn two_ways(mut c: ui.canvas.Ctx, g: (f32, f32), x: f32, y: f32, far: f32, head: f32, pen: ui.canvas.StrokeStyle) {
+    c.line(from_mid(g, -x * far, -y * far), from_mid(g, x * far, y * far), pen)
+    for e in [1.0f32, -1.0] {
+        for s in [1.0f32, -1.0] { c.line(from_mid(g, x * far * e, y * far * e), from_mid(g, (x * (far - head) - y * head * s) * e, (y * (far - head) + x * head * s) * e), pen) }
+    }
+}

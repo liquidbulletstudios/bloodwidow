@@ -1,0 +1,554 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Finds what is probably private in the text of a picture: addresses, numbers, keys, passwords.
+/// It works on what Windows read, on this PC, and can miss things: the user is told so.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum Secret { Key, Mail, Account, Card, Id, Network, Phone }
+
+/// A word as it was read, and where.
+pub struct Word { at: Area, text: str }
+
+/// A part to hide.
+@derive(Copy, Eq)
+pub struct Leak { at: Area, kind: Secret }
+
+/// Letters `from` to `to` of a line.
+@derive(Copy, Eq)
+priv struct Stretch { from: u64, to: u64, kind: Secret }
+
+priv fn is_num(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_big(b: u8) -> bool { b >= 65 && b <= 90 }
+priv fn is_small(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn is_word(b: u8) -> bool { is_num(b) || is_big(b) || is_small(b) }
+priv fn is_hex(b: u8) -> bool { is_num(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) }
+
+/// The letter before `i`, or a space where there is none.
+priv fn before(s: str, i: u64) -> u8 { if i == 0 { 32 } else { s.byte(i - 1) } }
+priv fn after(s: str, i: u64) -> u8 { if i >= s.len() { 32 } else { s.byte(i) } }
+
+/// Whether `what` stands at `i`. Byte by byte: a piece cut out there could begin inside a letter.
+priv fn stands(s: str, i: u64, what: str) -> bool {
+    if i + what.len() > s.len() { return false }
+    for k in 0..what.len() { if s.byte(i + k) != what.byte(k) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// One kind each. All look at one line and add what they find.
+// ---------------------------------------------------------------------------
+
+/// Words that say that a secret follows. The first few may also end a longer word, as in "dbPassword".
+priv const LABELS: [str; 25] = [
+    "pass", "password", "secret", "token", "passwd", "passwort", "passphrase", "passcode", "pwd", "pin", "api key", "api-key", "api_key", "apikey", "access key", "access_key"
+    "secret key", "secret_key", "private key", "private_key", "recovery code", "security code", "cvv", "cvc", "ssn"
+]
+
+/// What stands after such a word and a colon or an equals sign. Gives whether the line ends right
+/// there: then it stands beside it.
+priv fn labelled(s: str, mut out: Vec<Stretch>) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    let open = false
+    for n in 0..LABELS.len() {
+        let l = LABELS[n]
+        let i: u64 = 0
+        while i + l.len() <= low.len() {
+            let at = i
+            i += 1
+            if !stands(low, at, l) { continue }
+            if n > 3 && is_word(before(low, at)) { continue }
+            let p = at + l.len()
+            // Small print is often misread: whatever begins like it and has about its length will do.
+            if n == 0 { while p < low.len() && p < at + 11 && is_word(low.byte(p)) { p += 1 } }
+            while after(low, p) == 34 || after(low, p) == 39 || (after(low, p) == 32 && p < low.len()) { p += 1 }
+            let sign = after(low, p)
+            if p >= low.len() || (sign != 58 && sign != 61) { continue }
+            p += 1
+            while p < low.len() && (low.byte(p) == 32 || low.byte(p) == 34 || low.byte(p) == 39 || low.byte(p) == 61) { p += 1 }
+            if p >= low.len() {
+                open = true
+                continue
+            }
+            // One word after an equals sign; after a colon a few, up to the next thing with a colon.
+            let end = p
+            let words = 0u32
+            while end < s.len() {
+                let q = end
+                while q < s.len() && s.byte(q) != 32 { q += 1 }
+                if words > 0 && s.byte(q - 1) == 58 { break }
+                end = q
+                words += 1
+                if sign == 61 || words == 4 || q >= s.len() { break }
+                end = q + 1
+            }
+            out.push(Stretch { from: p, to: end, kind: .Key })
+        }
+    }
+    open
+}
+
+/// "://name:password@" in an address.
+priv fn sign_ins(s: str, mut out: Vec<Stretch>) {
+    for i in 3u64..s.len() {
+        // Gaps that were read into it don't end it.
+        if !stands(s, i - 2, "//") || !(s.byte(i - 3) == 58 || (s.byte(i - 3) == 32 && before(s, i - 3) == 58)) { continue }
+        let colon = false
+        let p = i
+        while p < s.len() && s.byte(p) != 47 {
+            if s.byte(p) == 32 && s.byte(p - 1) != 58 && after(s, p + 1) != 58 && after(s, p + 1) != 64 { break }
+            if s.byte(p) == 58 { colon = true }
+            if s.byte(p) == 64 {
+                if colon { out.push(Stretch { from: i, to: p, kind: .Key }) }
+                break
+            }
+            p += 1
+        }
+    }
+}
+
+/// How keys of well-known services begin.
+priv const KEY_STARTS: [str; 22] = [
+    "sk-", "sk_live_", "sk_test_", "pk_live_", "rk_live_", "whsec_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xapp-", "AKIA", "ASIA", "AIza", "eyJ", "ya29.", "npm_", "hf_"
+]
+
+priv fn in_key(b: u8) -> bool { is_word(b) || b == 95 || b == 45 || b == 46 || b == 43 || b == 61 || b == 47 }
+
+priv fn keys_in(s: str, mut out: Vec<Stretch>) {
+    for l in KEY_STARTS {
+        for i in 0..s.len() {
+            if i + l.len() > s.len() { break }
+            if is_word(before(s, i)) || !stands(s, i, l) { continue }
+            let p = i + l.len()
+            while p < s.len() && in_key(s.byte(p)) { p += 1 }
+            // A long key can be read as two words.
+            if p - i < 16 && p + 1 < s.len() && s.byte(p) == 32 {
+                let q = p + 1
+                while q < s.len() && in_key(s.byte(q)) { q += 1 }
+                if q - p > 10 { p = q }
+            }
+            if p - i >= 16 { out.push(Stretch { from: i, to: p, kind: .Key }) }
+        }
+    }
+    // Long runs of letters and digits all mixed up.
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        let nums = 0u32
+        let turns = 0u32
+        let big = false
+        let small = false
+        let hex = true
+        while i < s.len() && (is_word(s.byte(i)) || s.byte(i) == 95 || s.byte(i) == 43 || s.byte(i) == 61) {
+            let b = s.byte(i)
+            if is_num(b) { nums += 1 }
+            if is_big(b) { big = true }
+            if is_small(b) { small = true }
+            if !is_hex(b) { hex = false }
+            if i > from && is_word(b) && is_word(s.byte(i - 1)) && is_num(b) != is_num(s.byte(i - 1)) { turns += 1 }
+            i += 1
+        }
+        let n = i - from
+        if nums >= 4 && turns >= 4 && ((n >= 24 && big && small) || (n >= 32 && hex)) { out.push(Stretch { from, to: i, kind: .Key }) }
+        i += 1
+    }
+}
+
+/// Mail addresses, also with a space read into them.
+priv fn mails(s: str, mut out: Vec<Stretch>) {
+    for i in 0..s.len() {
+        if s.byte(i) != 64 { continue }
+        let a = i
+        if a > 1 && s.byte(a - 1) == 32 { a -= 1 }
+        let named = false
+        while a > 0 && (is_word(s.byte(a - 1)) || s.byte(a - 1) == 46 || s.byte(a - 1) == 95 || s.byte(a - 1) == 45 || s.byte(a - 1) == 43 || s.byte(a - 1) == 37 || s.byte(a - 1) >= 128) {
+            a -= 1
+            named = true
+        }
+        let b = i + 1
+        if b < s.len() && s.byte(b) == 32 { b += 1 }
+        let dotted = false
+        // It could end here: letters after a dot.
+        let whole = false
+        let run = 0u32
+        while b < s.len() {
+            let c = s.byte(b)
+            if c == 46 {
+                if dotted && run == 0 { break }
+                if dotted && run >= 2 { whole = true }
+                dotted = true
+                run = 0
+            } else if is_word(c) || c == 45 || c >= 128 {
+                run += 1
+            } else if c == 32 && !whole && !(dotted && run >= 2) && (s.byte(b - 1) == 46 || after(s, b + 1) == 46) {
+                // Goes on after the gap.
+            } else { break }
+            b += 1
+        }
+        while b > i && (s.byte(b - 1) == 46 || s.byte(b - 1) == 32) { b -= 1 }
+        let ends = false
+        for p in i + 1..b { if s.byte(p) == 46 && b - p > 2 { ends = true } }
+        if named && ends { out.push(Stretch { from: a, to: b, kind: .Mail }) }
+    }
+}
+
+/// Bank accounts (IBAN), by their check digits.
+priv fn accounts(s: str, mut out: Vec<Stretch>) {
+    for i in 0..s.len() {
+        if i + 15 > s.len() || is_word(before(s, i)) || !is_big(s.byte(i)) || !is_big(s.byte(i + 1)) || !is_num(s.byte(i + 2)) || !is_num(s.byte(i + 3)) { continue }
+        let raw: Vec<u8> = []
+        let p = i
+        let end: u64 = 0
+        while p < s.len() && raw.len() < 34 {
+            let b = s.byte(p)
+            if b == 32 && p + 1 < s.len() && s.byte(p + 1) != 32 {
+                p += 1
+                continue
+            }
+            if !is_num(b) && !is_big(b) { break }
+            raw.push(b)
+            p += 1
+            if raw.len() >= 15 && !is_word(after(s, p)) && checks_out(raw) { end = p }
+        }
+        if end > 0 { out.push(Stretch { from: i, to: end, kind: .Account }) }
+    }
+}
+
+priv fn checks_out(raw: [u8]) -> bool {
+    let m: u32 = 0
+    for k in 0..raw.len() {
+        let b = raw[(k + 4) % raw.len()].to_u32()
+        m = if b < 58 { (m * 10 + b - 48) % 97 } else { (m * 100 + b - 55) % 97 }
+    }
+    m == 1
+}
+
+/// Numbers in groups: cards, and social security numbers.
+priv fn cards(s: str, mut out: Vec<Stretch>) {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_num(s.byte(i)) || is_word(before(s, i)) {
+            i += 1
+            continue
+        }
+        // Its groups: where each begins and ends.
+        let g: Vec<(u64, u64)> = []
+        let dashes = true
+        loop {
+            let from = i
+            while i < s.len() && is_num(s.byte(i)) { i += 1 }
+            g.push((from, i))
+            if i + 1 < s.len() && (s.byte(i) == 32 || s.byte(i) == 45) && is_num(s.byte(i + 1)) {
+                if s.byte(i) == 32 { dashes = false }
+                i += 1
+            } else { break }
+        }
+        if is_word(after(s, i)) { continue }
+        if g.len() == 3 && dashes && g[0].1 - g[0].0 == 3 && g[1].1 - g[1].0 == 2 && g[2].1 - g[2].0 == 4 {
+            out.push(Stretch { from: g[0].0, to: g[2].1, kind: .Id })
+            continue
+        }
+        let a: u64 = 0
+        while a < g.len() {
+            let first = s.byte(g[a].0)
+            let n: u64 = 0
+            let b = a
+            let found = false
+            while b < g.len() && first >= 50 && first <= 54 {
+                n += g[b].1 - g[b].0
+                b += 1
+                if n > 19 { break }
+                // Four fours are a card even when a digit was misread.
+                let fours = b - a == 4 && n == 16 && g[a].1 - g[a].0 == 4 && g[a + 1].1 - g[a + 1].0 == 4 && g[a + 2].1 - g[a + 2].0 == 4
+                if fours || (n >= 13 && adds_up(s, g[a].0, g[b - 1].1)) {
+                    out.push(Stretch { from: g[a].0, to: g[b - 1].1, kind: .Card })
+                    found = true
+                    break
+                }
+            }
+            a = if found { b } else { a + 1 }
+        }
+    }
+}
+
+/// The check digit of a card.
+priv fn adds_up(s: str, from: u64, to: u64) -> bool {
+    let sum: u32 = 0
+    let twice = false
+    let p = to
+    while p > from {
+        p -= 1
+        if !is_num(s.byte(p)) { continue }
+        let d = s.byte(p).to_u32() - 48
+        sum += if twice { if d > 4 { d * 2 - 9 } else { d * 2 } } else { d }
+        twice = !twice
+    }
+    sum % 10 == 0
+}
+
+/// Addresses in a network: four numbers with dots, or groups of hex digits with colons.
+priv fn networks(s: str, mut out: Vec<Stretch>) {
+    for i in 0..s.len() {
+        if is_word(before(s, i)) || before(s, i) == 46 || before(s, i) == 58 { continue }
+        if is_num(s.byte(i)) {
+            let v: [u32; 4] = [0, 0, 0, 0]
+            let p = i
+            let good = true
+            for k in 0u64..4u64 {
+                let n = 0u64
+                while p < s.len() && is_num(s.byte(p)) && n < 4 {
+                    v[k] = v[k] * 10 + s.byte(p).to_u32() - 48
+                    p += 1
+                    n += 1
+                }
+                if n == 0 || n > 3 || v[k] > 255 { good = false }
+                if k < 3 { if after(s, p) == 46 { p += 1 } else { good = false } }
+                if !good { break }
+            }
+            // This PC itself, nobody, and masks give nothing away.
+            if good && !is_word(after(s, p)) && !(after(s, p) == 46 && is_num(after(s, p + 1))) && v[0] != 127 && v[0] != 0 && v[0] != 255 {
+                out.push(Stretch { from: i, to: p, kind: .Network })
+                continue
+            }
+        }
+        let p = i
+        let colons = 0u32
+        let dashes = 0u32
+        let double = false
+        while p < s.len() && (is_hex(s.byte(p)) || s.byte(p) == 58 || s.byte(p) == 45) {
+            if s.byte(p) == 58 {
+                colons += 1
+                if after(s, p + 1) == 58 { double = true }
+            }
+            if s.byte(p) == 45 { dashes += 1 }
+            p += 1
+        }
+        if is_word(after(s, p)) { continue }
+        if (dashes == 0 && (colons >= 5 || (double && colons >= 3))) || (colons == 0 && dashes == 5 && p - i == 17) { out.push(Stretch { from: i, to: p, kind: .Network }) }
+    }
+}
+
+/// Phone numbers, as they are usually written.
+priv fn phones(s: str, mut out: Vec<Stretch>) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let b = before(s, i)
+        if !(is_num(c) || c == 43 || c == 40) || is_word(b) || b == 46 || b == 45 || b == 43 || b == 47 {
+            i += 1
+            continue
+        }
+        let from = i
+        let groups: Vec<u64> = []
+        let digits: u64 = 0
+        let end = i
+        let gap = true
+        let p = i
+        while p < s.len() && digits < 16 {
+            let d = s.byte(p)
+            if is_num(d) {
+                if gap { groups.push(0) }
+                groups[groups.len() - 1] += 1
+                gap = false
+                digits += 1
+                p += 1
+                end = p
+                continue
+            }
+            let ok = d == 32 || d == 45 || d == 46 || d == 40 || d == 41 || (d == 43 && p == from)
+            if !ok || (d == 32 && before(s, p) == 32) { break }
+            gap = true
+            p += 1
+        }
+        let n = groups.len()
+        let shape = n >= 3 && groups[n - 1] == 4 && groups[n - 2] == 3 && groups[n - 3] == 3 && (n == 3 || (n == 4 && groups[0] == 1))
+        let good = !is_word(after(s, end)) && (match c {
+            43 => digits >= 8 && digits <= 15
+            40 => digits >= 9 && digits <= 12 && n >= 2 && groups[0] >= 2 && groups[0] <= 5
+            48 => digits >= 9 && digits <= 14 && n >= 2 && groups[0] >= 2 && groups[0] <= 5
+            _ => shape
+        })
+        if good { out.push(Stretch { from, to: end, kind: .Phone }) }
+        i = std.num.max<u64>(end, i + 1)
+    }
+}
+
+/// Everything private in one line, the surest first; and whether it ends in "Password:" or the like.
+priv fn stretches(s: str) -> (Vec<Stretch>, bool) {
+    let out: Vec<Stretch> = []
+    let open = labelled(s, mut out)
+    sign_ins(s, mut out)
+    keys_in(s, mut out)
+    mails(s, mut out)
+    accounts(s, mut out)
+    cards(s, mut out)
+    networks(s, mut out)
+    phones(s, mut out)
+    (out, open)
+}
+
+// ---------------------------------------------------------------------------
+// From letters to places
+// ---------------------------------------------------------------------------
+
+/// Whether word `i` and the one after it stand closer together than a space is wide: one word, read
+/// as two. Not after a colon or comma, which end one.
+priv fn grown_together(row: [Word], i: u64) -> bool {
+    let last = before(row[i].text, row[i].text.len())
+    if last == 58 || last == 44 || last == 59 { return false }
+    let high = std.num.max<i32>(row[i].at.h, row[i + 1].at.h)
+    (row[i + 1].at.x - row[i].at.r()) * 5 < high
+}
+
+/// Words `from` to `to` of a line as one box, with a little room so that nothing sticks out; at
+/// the sides at most half of the gap to the next word.
+priv fn box_of(row: [Word], from: u64, to: u64) -> Area {
+    let x0 = row[from].at.x
+    let y0 = row[from].at.y
+    let x1 = row[from].at.r()
+    let y1 = row[from].at.b()
+    for i in from + 1..to {
+        x0 = std.num.min<i32>(x0, row[i].at.x)
+        y0 = std.num.min<i32>(y0, row[i].at.y)
+        x1 = std.num.max<i32>(x1, row[i].at.r())
+        y1 = std.num.max<i32>(y1, row[i].at.b())
+    }
+    let m = std.num.max<i32>((y1 - y0) / 4, 3)
+    let left = if from > 0 { std.num.clamp<i32>((x0 - row[from - 1].at.r()) / 2, 1, m) } else { m }
+    let right = if to < row.len() { std.num.clamp<i32>((row[to].at.x - x1) / 2, 1, m) } else { m }
+    area(x0 - left, y0 - m, x1 - x0 + left + right, y1 - y0 + m * 2)
+}
+
+/// The parts of the picture to hide, from the lines that were read in it.
+pub fn leaks_in(rows: [Vec<Word>]) -> Vec<Leak> {
+    let out: Vec<Leak> = []
+    // Between the first and the last line of a private key in a file.
+    let pem = false
+    for r in 0..rows.len() {
+        if rows[r].len() == 0 { continue }
+        let line = ""
+        let from: Vec<u64> = []
+        for w in rows[r] {
+            if line.len() > 0 { line.push(" ") }
+            from.push(line.len())
+            line.push(w.text)
+        }
+        let count = from.len()
+        if std.text.contains(line, "PRIVATE KEY") && std.text.contains(line, "BEGIN") { pem = true }
+        if pem {
+            out.push(Leak { at: box_of(rows[r], 0, count), kind: .Key })
+            if std.text.contains(line, "PRIVATE KEY") && std.text.contains(line, "END") { pem = false }
+            continue
+        }
+        let got = stretches(line)
+        let taken = std.Vec.filled(count, false)
+        for s in got.0 {
+            let a: u64 = 0
+            while a + 1 < count && from[a + 1] <= s.from { a += 1 }
+            let b = a + 1
+            while b < count && from[b] < s.to { b += 1 }
+            while a > 0 && grown_together(rows[r], a - 1) { a -= 1 }
+            while b < count && grown_together(rows[r], b - 1) { b += 1 }
+            // What is hidden already is not counted twice.
+            let fresh = false
+            for i in a..b {
+                if !taken[i] { fresh = true }
+                taken[i] = true
+            }
+            if fresh { out.push(Leak { at: box_of(rows[r], a, b), kind: s.kind }) }
+        }
+        if !got.1 { continue }
+        // The nearest words to the right on the same height.
+        let l = rows[r][count - 1].at
+        let best: Option<u64> = .None
+        for q in 0..rows.len() {
+            if q == r || rows[q].len() == 0 { continue }
+            let a = rows[q][0].at
+            let both = std.num.min<i32>(a.b(), l.b()) - std.num.max<i32>(a.y, l.y)
+            if both * 2 <= std.num.min<i32>(a.h, l.h) || a.x < l.r() { continue }
+            if best is .Some(o) { if rows[o][0].at.x <= a.x { continue } }
+            best = .Some(q)
+        }
+        if best is .Some(q) { out.push(Leak { at: box_of(rows[q], 0, std.num.min<u64>(rows[q].len(), 4)), kind: .Key }) }
+    }
+    out
+}
+
+/// "2 email addresses, a phone number".
+pub fn said_of(leaks: [Leak]) -> str {
+    let names: [(Secret, str, str); 7] = [
+        (.Key, "a password or key", "passwords or keys"), (.Mail, "an email address", "email addresses"), (.Card, "a card number", "card numbers"), (.Account, "a bank account", "bank accounts")
+        (.Id, "a social security number", "social security numbers"), (.Phone, "a phone number", "phone numbers"), (.Network, "a network address", "network addresses")
+    ]
+    let out = ""
+    for (kind, one, many) in names {
+        let n = 0u32
+        for s in leaks { if s.kind == kind { n += 1 } }
+        if n == 0 { continue }
+        if out.len() > 0 { out.push(", ") }
+        out.push(if n == 1 { one.clone() } else { "$n $many" })
+    }
+    out
+}
+
+/// What of a line would be hidden, for the tests.
+priv fn hidden_in(s: str) -> str {
+    let out = ""
+    let last = Stretch { from: 0, to: 0, kind: .Key }
+    for x in stretches(s).0 {
+        // Of two finds in the same place the first counts.
+        if x.from >= last.from && x.to <= last.to { continue }
+        last = x
+        if out.len() > 0 { out.push("|") }
+        out.push(s[x.from..x.to])
+    }
+    out
+}
+
+test "private things are found in a line" {
+    let bad = ""
+    for (line, want) in [
+        ("Write to jane.doe+shop@mail.example.co.uk, please.", "jane.doe+shop@mail.example.co.uk"), ("a jane @example. com b", "jane @example. com"), ("Mail bob@example.com. Thanks", "bob@example.com")
+        ("Card 4111 1111 1111 1111 12/29", "4111 1111 1111 1111"), ("Card 4111-1111-1111-1112", "4111-1111-1111-1112"), ("378282246310005", "378282246310005")
+        ("IBAN DE89 3704 0044 0532 0130 00 BIC", "DE89 3704 0044 0532 0130 00"), ("GB82WEST12345698765432", "GB82WEST12345698765432")
+        ("IPv4 Address. . . : 192.168.1.42", "192.168.1.42"), ("fe80::1ff:fe23:4567:890a", "fe80::1ff:fe23:4567:890a"), ("MAC 00-1A-2B-3C-4D-5E", "00-1A-2B-3C-4D-5E")
+        ("Call +1 (555) 123-4567 now", "+1 (555) 123-4567"), ("(555) 123-4567", "(555) 123-4567"), ("555-123-4567", "555-123-4567"), ("Tel. 030 901820 12", "030 901820 12"), ("SSN 078-05-1120", "078-05-1120")
+        ("Password: hunter2", "hunter2"), ("DB_PASSWORD=s3cret! PORT=5432", "s3cret!"), ("\"apiKey\": \"abc 123\"", "abc 123\""), ("PIN: 4711 Name: Bob", "4711 "), ("dbPassword = x9", "x9")
+        ("export K sk-proj-abcdefghij0123456789", "sk-proj-abcdefghij0123456789"), ("ghp_16C7e42F292c6912E7710c838347Ae178B4a", "ghp_16C7e42F292c6912E7710c838347Ae178B4a")
+        ("• Größe “jörg@bücher.de” … Paßwort", "“jörg@bücher.de”"), ("— Password: пароль été", "пароль été"), ("»+49 30 901820«", "+49 30 901820")
+        ("DB PASSIWRD=s3cret x", "s3cret"), ("postgres: //admin: hunter22@db. internal/app", "admin: hunter22|hunter22@db. internal")
+        ("postgres://admin:pa55@db.local/x", "admin:pa55|pa55@db.local"), ("id 9f86d081884c7d659a2feaa0c55ad015", "9f86d081884c7d659a2feaa0c55ad015")
+    ] {
+        let got = hidden_in(line)
+        if got != want { bad.push("[$line: $got] ") }
+    }
+    assert bad == ""
+    assert stretches("Password:").1 && stretches("  Your PIN :").1 && !stretches("Password").1
+}
+
+test "ordinary things are left alone" {
+    let bad = ""
+    for line in [
+        "", "2026-12-30 23:34:05.123", "Version 10.0.26300.1742 (x64)", "v1.2.3.4 is out", "127.0.0.1:8080", "Follow @bloodwidow today", "3840 x 2160 at 120 Hz", "Total 1,234,567.89 USD", "1024 2048 4096 8192"
+        "Shipping: tomorrow", "Forgot your password? Click here", "https://example.com/a//b: c", "Passwords are safe", "src/components/VeryLongComponentName2026.tsx", "Screenshot_20261230_123456_Chrome.png", "Order 1234567890123", "12:30:45 left", "@", "a@b", ":", "=", "://", "+", "("
+        "Widow 2026-12-30 153012.png", "Lines 100 200 300 400", "The pin is red", "•…—éüß日本語 “”", "ü", "日本://語@", "550e8400-e29b-41d4-a716-446655440000", "50% of 1000 (2000)"
+    ] {
+        let got = hidden_in(line)
+        if got.len() > 0 { bad.push("[$line: $got] ") }
+    }
+    assert bad == ""
+}
+
+priv fn test_word(x: i32, y: i32, t: str) -> Word { Word { at: area(x, y, 50, 20), text: t.clone() } }
+
+test "what is found has its place in the picture" {
+    let rows: Vec<Vec<Word>> = [[test_word(0, 0, "Mail"), test_word(60, 0, "bob"), test_word(120, 0, "@example.com"), test_word(180, 0, "now")], [test_word(0, 40, "Password:")], [test_word(300, 41, "correct"), test_word(360, 41, "horse")], [test_word(200, 80, "other")]]
+    let got = leaks_in(rows)
+    assert got.len() == 2 && got[0] == (Leak { at: area(55, -5, 120, 30), kind: .Mail }) && got[1] == (Leak { at: area(295, 36, 120, 30), kind: .Key })
+    assert said_of(got) == "a password or key, an email address" && said_of([]) == ""
+    // "person 8@" read as two words, right next to each other; a real space keeps "from" out of it.
+    let near: Vec<Vec<Word>> = [[test_word(0, 0, "from"), test_word(56, 0, "person"), test_word(107, 0, "8@example.com")]]
+    assert leaks_in(near)[0].at == area(53, -5, 109, 30)
+    let pem: Vec<Vec<Word>> = [[test_word(0, 0, "-----BEGIN PRIVATE KEY-----")], [test_word(0, 30, "MIIE")], [test_word(0, 60, "-----END PRIVATE KEY-----")], [test_word(0, 90, "done")]]
+    assert leaks_in(pem).len() == 3
+}

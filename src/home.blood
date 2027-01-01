@@ -1,0 +1,900 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The main window itself: what the mouse and the keyboard do in it, what moves by itself, and
+/// the pictures it shows. How it looks is in `homeview` and `prefs`.
+namespace bloodwidow
+
+/// What the main window asks of the rest of the program.
+pub enum Errand {
+    /// These three close the window first, so that it is neither in the way nor in the picture.
+    Capture
+    Film
+    Region { at: Area }
+    Display { at: Area }
+    Paste
+    AskFile
+    OpenFile { path: str }
+    Copy { id: u64 }
+    Edit { id: u64 }
+    Pin { id: u64 }
+    /// The settings were changed; `soon` when there is more to come.
+    Changed { soon: bool }
+    /// The next combination of keys is meant for a shortcut, or no longer.
+    Record { on: bool }
+    SnipOff { on: bool }
+    /// What notifications of this size look like.
+    ShowCard { size: CardSize }
+    Welcomed
+    File
+    Quit
+}
+
+/// A capture's picture on the graphics card, and how large it is there.
+@derive(Copy, Eq)
+pub struct OnCard { id: u64 = 0, w: u32 = 0, h: u32 = 0 }
+
+/// What the mouse has hold of: the map, from this pixel of the desktop on.
+@derive(Copy, Eq)
+pub enum Aim { No, Map { from: Spot, at: Dot, far: bool } }
+
+pub struct Home {
+    pane: Pane<HomeMsg>
+    bar: Bar = Bar {}
+    view: HomeView
+    /// The window in pixels, its display's scale, and when either changed last.
+    w: u32 = 0
+    h: u32 = 0
+    scale: f32 = 1.0
+    size_at: u64 = 0
+    /// The page has to be laid out again.
+    lay: bool = true
+    /// The desktop pictures as they came, and how large each is on the graphics card.
+    walls: Vec<Wall> = []
+    hung: Vec<(u32, u32)> = []
+    /// The captures shown, and which are on the card how large.
+    list: Vec<Recent> = []
+    tiled: [OnCard; 6] = [OnCard {}; 6]
+    newest: OnCard = OnCard {}
+    shown: OnCard = OnCard {}
+    /// What the light and the colour picker's pictures were made for.
+    lights: u32 = 999
+    hue: f32 = -1.0
+    hues: bool = false
+    aim: Aim = .No
+    pointer: Dot = Dot {}
+    inside: bool = false
+    /// Settings on their way in or out, 0 to 1 by the clock.
+    slide: f32 = 0.0
+    /// Something was moving in the last frame.
+    moved: bool = false
+    /// When everything was moved last, and when the first run began to play.
+    last: u64 = 0
+    demo: u64 = 0
+    still: bool = false
+    trial: bool = false
+    errands: Vec<Errand> = []
+    closed: bool = false
+}
+
+/// The picture of the display and what lies on it is made afresh when the window has kept its
+/// size for this long.
+priv const SETTLED: u64 = 120_000_000
+
+pub fn Home.new(move pane: Pane<HomeMsg>, k: Look, s: Settings, screens: Vec<Area>, trial: bool) -> Home {
+    let look = k
+    look.tips = pane.tips
+    let e = Home { pane: move pane, view: HomeView { k: look, s: s.clone(), welcome: !s.first_run_done }, trial }
+    e.set_screens(screens)
+    e
+}
+
+/// Opens the window on the display with the pointer.
+pub fn Home.open(k: Look, s: Settings, screens: Vec<Area>, list: Vec<Recent>, settings: bool, trial: bool) -> Option<Home> needs { Sys, ui.WindowHost } {
+    let mode = ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: true, tabbed: false, min_w_pt: 760.0, min_h_pt: 536.0 }
+    let .Some(pane) = Pane.open<HomeMsg>(1080.0, 736.0, "Blood Widow", k.p.light, mode) else { return .None }
+    let _ = load_fonts(mut pane.sh)
+    let e = Home.new(move pane, k, s, screens, trial)
+    e.still = animations_off()
+    e.list = list.clone()
+    e.view.settings = settings && !e.view.welcome
+    // What is there from the start does not slide in.
+    if e.view.settings || e.view.welcome { e.slide = 1.0 }
+    hook_pointer(e.pane.window, trial)
+    Win.take_files(e.pane.window, 1)
+    set_window(mut e.pane, 1080.0, 736.0, 760.0, 536.0)
+    let evs = no_events()
+    let n = ui.poll_live(e.pane.sh.host_handle(), 0, mut evs, std.ffi.CFn<ui.LiveEventCAbi>.null(), 0)
+    for i in 0..n {
+        e.pane.saw(evs[i])
+        e.act(evs[i])
+    }
+    let _ = e.show()
+    show_window(e.pane)
+    take_keyboard(e.pane.window, trial)
+    .Some(e)
+}
+
+/// Hears what happened in the main window, which lives in box `raw`: Windows calls `live_home` at
+/// every new size while an edge of it is dragged.
+priv fn hear_home(raw: u64, wait: u64) -> bool needs { Sys, ui.WindowHost } {
+    let host = std.hot.try_with_box_mut<Home, u64>(raw, { mut e => e.pane.sh.host_handle() }) ?? 0
+    if host == 0 { return false }
+    let evs = no_events()
+    let n = ui.poll_live(host, wait, mut evs, Proc.live_home(), raw)
+    if n == 0 { return false }
+    let _ = std.hot.try_with_box_mut<Home, ()>(raw, { mut e =>
+        for i in 0..n {
+            e.pane.saw(evs[i])
+            e.act(evs[i])
+        }
+    })
+    true
+}
+
+@c_fn("bloodwidow_live_home")
+pub fn live_home(target: u64, ev: ui.engine.HostEvent, raw: u64) -> u64 needs { Win, Proc, ui.WindowHost } {
+    if ev.kind != ui.engine.EV_RESIZE { return 0 }
+    match std.hot.try_box_claim<Home>(raw) {
+        .Claimed { value } => {
+            let e = move value
+            let mine = e.pane.sh.host_handle() == target
+            if mine {
+                let _ = e.pane.route(mut e.view, ev, draw_home, on_home)
+                e.pane.dirty = true
+                // Windows waits for this frame; there is no refresh to wait for.
+                e.pane.ticking = false
+                let _ = e.show()
+            }
+            std.hot.box_put<Home>(raw, move e)
+            if mine { 1 } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is on it
+// ---------------------------------------------------------------------------
+
+/// The displays there are, from left to right.
+pub fn Home.set_screens(mut e: Home, list: Vec<Area>) {
+    let all: Vec<Area> = []
+    // In the order they lie, so that the keyboard goes through them that way.
+    for a in list {
+        let i: u64 = 0
+        while i < all.len() && (all[i].x < a.x || (all[i].x == a.x && all[i].y <= a.y)) { i += 1 }
+        let next: Vec<Area> = []
+        for j in 0..all.len() {
+            if j == i { next.push(a) }
+            next.push(all[j])
+        }
+        if i == all.len() { next.push(a) }
+        all = next
+    }
+    if all.len() > WALLS_MAX { all.truncate(WALLS_MAX) }
+    e.view.main = 0
+    e.view.walls = []
+    e.view.shine = []
+    e.view.copy = []
+    e.hung = []
+    for i in 0..all.len() {
+        // Windows' main display begins at 0, 0.
+        if all[i].x == 0 && all[i].y == 0 { e.view.main = i }
+        e.view.walls.push(ui.ImageId.none())
+        e.view.shine.push(0.0)
+        e.view.copy.push(0.0)
+        e.hung.push((0u32, 0u32))
+    }
+    e.view.screens = all
+    e.lay = true
+    e.pane.dirty = true
+}
+
+/// A desktop picture has been read.
+pub fn Home.hang(mut e: Home, move w: Wall) {
+    let kept: Vec<Wall> = []
+    for i in 0..e.view.screens.len() { if e.view.screens[i] == w.at { e.hung[i] = (0, 0) } }
+    for o in move std.mem.replace(mut e.walls, []) { if o.at != w.at { kept.push(move o) } }
+    kept.push(move w)
+    e.walls = kept
+    e.pane.dirty = true
+}
+
+/// This session's captures, newest first.
+pub fn Home.set_list(mut e: Home, list: [Recent]) {
+    e.list = []
+    for r in list { e.list.push(r) }
+    e.lay = true
+    e.pane.dirty = true
+}
+
+/// The settings as they are now, after a change somewhere else.
+pub fn Home.set_settings(mut e: Home, s: Settings) {
+    e.view.s = s.clone()
+    e.pane.dirty = true
+}
+
+/// Settings are asked for from elsewhere.
+pub fn Home.show_settings(mut e: Home) {
+    if e.view.welcome { return }
+    e.view.settings = true
+    e.lay = true
+    e.pane.dirty = true
+}
+
+pub fn Home.dress(mut e: Home, k: Look) needs { Win, ui.WindowHost } {
+    e.view.k = k
+    e.view.k.tips = e.pane.tips
+    e.still = animations_off()
+    let _ = e.pane.sh.set_theme(if k.p.light { .Light } else { .Dark })
+    e.pane.dirty = true
+}
+
+/// A combination of keys was pressed for the shortcut being recorded; None to leave it.
+pub fn Home.recorded(mut e: Home, key: Option<Hotkey>) {
+    let .Some(d) = e.view.recording else { return }
+    e.view.recording = .None
+    e.errands.push(.Record { on: false })
+    e.pane.dirty = true
+    let .Some(k) = key else { return }
+    // One combination does one thing: it is taken off the other action first.
+    for x in DEEDS {
+        let list = kept_keys(e.view.s.keys_of(x), k)
+        if x == d { list.push(k) }
+        e.view.s.set_keys(x, list)
+    }
+    e.errands.push(.Changed { soon: false })
+}
+
+/// The list without `k`.
+priv fn kept_keys(list: [Hotkey], k: Hotkey) -> Vec<Hotkey> {
+    let out: Vec<Hotkey> = []
+    for x in list { if x != k { out.push(x) } }
+    out
+}
+
+pub fn Home.close(mut e: Home) needs { Win, ui.WindowHost } {
+    if e.pane.window != 0 {
+        // Gone at once, not faded out: what comes next may be a picture of the screen.
+        let _ = window_trait(e.pane.window, 3, 1)
+        let _ = Win.show(e.pane.window, 0)
+    }
+    e.pane.close()
+}
+
+// ---------------------------------------------------------------------------
+// The mouse and the keyboard
+// ---------------------------------------------------------------------------
+
+/// Whether a click here is meant for the map itself.
+priv fn Home.on_map(e: Home, p: Dot) -> bool {
+    if e.view.welcome || !inside(e.view.plan.map.all(), p.x, p.y) || e.on_panel(p) { return false }
+    !e.view.on_copy
+}
+
+priv fn Home.on_panel(e: Home, p: Dot) -> bool {
+    (e.view.open > 0.0 && inside(e.view.panel, p.x, p.y)) || (e.view.picking is .Some(_) && inside(e.view.picker(), p.x, p.y))
+}
+
+pub fn Home.act(mut e: Home, ev: ui.engine.HostEvent) needs { Win, Proc, ui.WindowHost } {
+    let kind = ev.kind
+    if kind == ui.engine.EV_QUIT {
+        e.closed = true
+        return
+    }
+    let at = dot(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    if kind == ui.engine.EV_MOVE {
+        let gone = ev.a == -16 && ev.b == -16
+        if e.aim is .Map { from, at: start, far } {
+            e.pointer = at
+            if !far && at.far(start) < 3.0 { return }
+            e.aim = .Map { from, at: start, far: true }
+            e.view.drag = .Some(area_between(from, e.view.plan.map.desktop(at.x, at.y)))
+            return
+        }
+        e.inside = !gone
+        if !gone { e.pointer = at }
+        let _ = e.pane.route(mut e.view, ev, draw_home, on_home)
+        e.look()
+        return
+    }
+    if kind == ui.engine.EV_DOWN {
+        e.pointer = at
+        e.inside = true
+        e.look()
+        if e.view.picking is .Some(_) && !inside(e.view.picker(), at.x, at.y) && !inside(e.view.cell, at.x, at.y) { e.view.picking = .None }
+        if ui.engine.button_from_mods(ev.mods) is .Left && e.on_map(at) {
+            e.aim = .Map { from: e.view.plan.map.desktop(at.x, at.y), at, far: false }
+            return
+        }
+        let _ = e.pane.route(mut e.view, ev, draw_home, on_home)
+        e.obey()
+        return
+    }
+    if kind == ui.engine.EV_UP {
+        if e.aim is .Map { from: _, at: _, far } {
+            let drag = e.view.drag
+            e.aim = .No
+            e.view.drag = .None
+            if !far {
+                e.errands.push(.Capture)
+            } else if drag is .Some(r) {
+                if r.w > 2 && r.h > 2 { e.errands.push(.Region { at: r }) }
+            }
+            e.look()
+            return
+        }
+        let _ = e.pane.route(mut e.view, ev, draw_home, on_home)
+        e.obey()
+        return
+    }
+    if kind == ui.engine.EV_KEY {
+        if e.key(ev) { return }
+    }
+    if kind == ui.engine.EV_BLUR {
+        // The mouse button may come up elsewhere.
+        e.aim = .No
+        e.view.drag = .None
+        if e.view.recording is .Some(_) { e.recorded(.None) }
+    }
+    let _ = e.pane.route(mut e.view, ev, draw_home, on_home)
+    e.obey()
+}
+
+/// Does what a key says. False when that is a matter for what has the keyboard.
+priv fn Home.key(mut e: Home, ev: ui.engine.HostEvent) -> bool needs { Win, Proc } {
+    let plain = ev.mods & 15 == 0
+    if ev.a == 27 && plain {
+        if e.aim is .Map { .. } {
+            e.aim = .No
+            e.view.drag = .None
+        } else if e.view.recording is .Some(_) {
+            e.recorded(.None)
+        } else if e.view.picking is .Some(_) {
+            e.view.picking = .None
+        } else if e.view.settings {
+            e.view.settings = false
+            e.lay = true
+        }
+        return true
+    }
+    if e.view.recording is .Some(_) {
+        // What Windows keeps for itself is heard by the helper; the rest arrives here as well.
+        if hotkey_of(ev) is .Some(k) { e.recorded(.Some(k)) }
+        return true
+    }
+    // Ctrl+V anywhere opens the picture on the clipboard, except where text goes.
+    if ev.a == 118 && ev.mods & 15 == 1 && e.view.picking is .None && !e.view.welcome {
+        e.errands.push(.Paste)
+        return true
+    }
+    false
+}
+
+/// The combination a key event stands for, if a shortcut can be made of it: a letter or digit
+/// needs Ctrl, Alt or the Windows key.
+priv fn hotkey_of(ev: ui.engine.HostEvent) -> Option<Hotkey> {
+    let a = ev.a
+    let vk: u32 = if a >= 97 && a <= 122 { a.to_u32() - 32 } else if a >= 48 && a <= 57 { a.to_u32() } else if a >= 63236 && a <= 63247 { a.to_u32() - 63236 + 0x70 } else { match a {
+        32 => 0x20, 9 => 0x09, 63232 => 0x26, 63233 => 0x28, 63234 => 0x25, 63235 => 0x27
+        63271 => 0x2D, 63272 => 0x2E, 63273 => 0x24, 63275 => 0x23, 63276 => 0x21, 63277 => 0x22
+        _ => 0
+    } }
+    if vk == 0 { return .None }
+    let k = Hotkey { ctrl: ev.mods & 1 != 0, shift: ev.mods & 2 != 0, alt: ev.mods & 4 != 0, win: ev.mods & 8 != 0, vk }
+    if !k.ctrl && !k.alt && !k.win && (vk < 0x70 || vk > 0x87) { return .None }
+    .Some(k)
+}
+
+/// Notes what the pointer is on: a display, a copy button, a capture.
+pub fn Home.look(mut e: Home) needs { Win, Proc } {
+    let p = e.pointer
+    let free = e.inside && !e.view.welcome && !e.on_panel(p) && e.aim == .No
+    let over: Option<u64> = .None
+    if free { for i in 0..e.view.screens.len() { if inside(e.view.display(i), p.x, p.y) { over = .Some(i) } } }
+    e.view.over = over
+    e.view.at = p
+    e.view.on_copy = false
+    if over is .Some(i) {
+        if e.pane.scene.rect_of(copy_id(i)) is .Some(r) { e.view.on_copy = inside(r, p.x, p.y) }
+    }
+    let hot: Option<u64> = .None
+    if free { for i in 0..std.num.min<u64>(e.view.tiles.len(), e.view.plan.tiles.len()) { if inside(e.view.plan.tiles[i], p.x, p.y) { hot = .Some(i) } } }
+    if hot is .None && e.pane.scene.focus_visible() {
+        let id = e.pane.scene.focused()
+        for i in 0..e.view.tiles.len() { if id == tile_id(i) || id == offer_id("copy") || id == offer_id("pin") { if id == tile_id(i) || e.view.hot == .Some(i) { hot = .Some(i) } } }
+    }
+    e.view.hot = hot
+    let guides = false
+    if e.inside && e.view.settings && e.view.part == .General { if e.pane.scene.rect_of(guides_id()) is .Some(r) { guides = inside(r, p.x, p.y) } }
+    e.view.guides = guides
+    let about = false
+    if e.inside && e.view.settings && !(e.view.picking is .Some(_) && inside(e.view.picker(), p.x, p.y)) { if e.pane.scene.rect_of(about_id()) is .Some(r) { about = inside(r, p.x, p.y) } }
+    e.view.on_about = about
+    if e.pane.window != 0 { set_pointer(e.pane.window, if e.view.on_copy || (hot is .Some(_) && e.inside) { HAND } else if over is .Some(_) || e.aim != .No { CROSS } else { 0 }) }
+}
+
+priv fn copy_id(i: u64) -> ui.Id { ui.Id.root().child("root").child("map").child("copy").index(i).child("at") }
+
+priv fn offer_id(what: str) -> ui.Id { ui.Id.root().child("root").child("page").child("offers").child("at").child("row").child(what) }
+
+priv fn about_id() -> ui.Id { ui.Id.root().child("root").child("panel").child("at").child("about").child("at") }
+
+priv fn guides_id() -> ui.Id { ui.Id.root().child("root").child("panel").child("at").child("body").child("at").child("general").child("guides") }
+
+/// Carries out what was clicked.
+pub fn Home.obey(mut e: Home) needs { Win, Proc } {
+    if e.view.asked.len() == 0 { return }
+    let list = std.mem.replace(mut e.view.asked, [])
+    for m in move list {
+        let changed = false
+        match move m {
+            .Capture => e.errands.push(.Capture)
+            .Film => e.errands.push(.Film)
+            .Paste => e.errands.push(.Paste)
+            .Open => e.errands.push(.AskFile)
+            .CopyDisplay { i } => { if i < e.view.screens.len() { e.errands.push(.Display { at: e.view.screens[i] }) } }
+            .Edit { i } => { if i < e.view.tiles.len() { e.errands.push(.Edit { id: e.view.tiles[i].id }) } }
+            .Copy { i } => { if i < e.view.tiles.len() { e.errands.push(.Copy { id: e.view.tiles[i].id }) } }
+            .Pin { i } => { if i < e.view.tiles.len() { e.errands.push(.Pin { id: e.view.tiles[i].id }) } }
+            .Settings => {
+                e.view.settings = !e.view.settings
+                e.view.picking = .None
+                e.recorded(.None)
+                e.lay = true
+            }
+            .Turn { to } => {
+                e.view.part = to
+                e.view.picking = .None
+                e.recorded(.None)
+            }
+            .Mode { m } => {
+                e.view.s.capture_mode = m
+                changed = true
+            }
+            .Flip { what } => {
+                match what {
+                    .Lens => e.view.s.magnifier = !e.view.s.magnifier
+                    .Guides => e.view.s.guides = !e.view.s.guides
+                    .FilmSound => e.view.s.film_sound = !e.view.s.film_sound
+                    .FilmMic => e.view.s.film_mic = !e.view.s.film_mic
+                    .FilmPointer => e.view.s.film_pointer = !e.view.s.film_pointer
+                    .News => e.view.s.news = !e.view.s.news
+                    .Windows => e.view.s.windows = !e.view.s.windows
+                    .Card => e.view.s.toast = !e.view.s.toast
+                    .Sound => e.view.s.sound = !e.view.s.sound
+                    .Ready => e.view.s.ready = !e.view.s.ready
+                    .Swift => e.view.s.swift = !e.view.s.swift
+                    .Startup => e.view.s.start_with_windows = !e.view.s.start_with_windows
+                    .SnipOff => {
+                        e.view.snip_off = !e.view.snip_off
+                        e.errands.push(.SnipOff { on: e.view.snip_off })
+                    }
+                    .GiveSnip => e.view.give_snip = !e.view.give_snip
+                    .AtStart => e.view.at_start = !e.view.at_start
+                }
+                changed = what == .Lens || what == .Guides || what == .News || what == .Windows || what == .Card || what == .Sound || what == .Ready || what == .Swift || what == .Startup || what == .FilmSound || what == .FilmMic || what == .FilmPointer
+            }
+            .Rate { to } => {
+                e.view.s.film_rate = to
+                changed = true
+            }
+            .Stay { s } => {
+                e.view.s.toast_seconds = s
+                changed = true
+            }
+            .CardSize { to } => {
+                e.view.s.toast_size = to
+                changed = true
+                e.errands.push(.ShowCard { size: to })
+            }
+            .Record { d } => {
+                e.recorded(.None)
+                e.view.recording = .Some(d)
+                e.errands.push(.Record { on: true })
+            }
+            .NoRecord => e.recorded(.None)
+            .Remove { d, i } => {
+                let list = kept_keys(e.view.s.keys_of(d), e.view.s.keys_of(d)[i])
+                e.view.s.set_keys(d, list)
+                changed = true
+            }
+            .UsualKeys => {
+                let usual = Settings {}
+                for d in DEEDS {
+                    let list = kept_keys(usual.keys_of(d), Hotkey {})
+                    e.view.s.set_keys(d, list)
+                }
+                changed = true
+            }
+            .Theme { t } => {
+                e.view.s.theme = t
+                changed = true
+            }
+            .Preset { i } => {
+                e.view.s.colours = Colours { dim: e.view.s.colours.dim, ..presets()[i].c }
+                e.view.picking = .None
+                changed = true
+            }
+            .UsualColours => {
+                e.view.s.colours = Colours {}
+                e.view.picking = .None
+                changed = true
+            }
+            .Pick { i } => {
+                let same = e.view.picking is .Some(p) && p == i
+                e.view.picking = if same { .None } else { .Some(i) }
+                if !same {
+                    let now = colour_now(e.view.k, e.view.s.colours, i)
+                    e.view.hsv = to_hsv(now)
+                    e.view.hex_says = hex(now)
+                    if e.pane.scene.rect_of(cell_id(i)) is .Some(r) { e.view.cell = r }
+                }
+            }
+            .Shade { s, v, done } => {
+                e.view.hsv.s = s
+                e.view.hsv.v = v
+                e.take_colour(!done)
+            }
+            .Hue { h, done } => {
+                e.view.hsv.h = h
+                e.take_colour(!done)
+            }
+            .Hex { text } => {
+                let t = move text
+                e.view.hex_says = if t.len() > 7 { t[0..7].clone() } else { t }
+                if e.view.picking is .Some(i) { if parse_hex(e.view.hex_says) is .Some(c) {
+                    let was = e.view.hsv.h
+                    e.view.hsv = to_hsv(c)
+                    // A grey has no hue of its own.
+                    if e.view.hsv.s == 0.0 { e.view.hsv.h = was }
+                    e.view.s.colours.set(i, .Some(c))
+                    e.errands.push(.Changed { soon: true })
+                } }
+            }
+            .UsualColour => {
+                if e.view.picking is .Some(i) {
+                    e.view.s.colours.set(i, .None)
+                    e.view.picking = .None
+                    changed = true
+                }
+            }
+            .Dim { to, done } => {
+                let v = to.to_u8()
+                e.view.s.colours.dim = if v == DIM { .None } else { .Some(v) }
+                e.errands.push(.Changed { soon: !done })
+            }
+            .File => e.errands.push(.File)
+            .Quit => e.errands.push(.Quit)
+            .Begin => {
+                if e.view.give_snip { e.errands.push(.SnipOff { on: true }) }
+                e.view.s.start_with_windows = e.view.at_start
+                e.view.s.first_run_done = true
+                e.view.welcome = false
+                e.lay = true
+                e.errands.push(.Changed { soon: false })
+                e.errands.push(.Welcomed)
+            }
+        }
+        if changed { e.errands.push(.Changed { soon: false }) }
+    }
+}
+
+/// The colour in the picker becomes the user's own.
+priv fn Home.take_colour(mut e: Home, soon: bool) {
+    let .Some(i) = e.view.picking else { return }
+    let c = from_hsv(e.view.hsv)
+    e.view.s.colours.set(i, .Some(c))
+    e.view.hex_says = hex(c)
+    e.errands.push(.Changed { soon })
+}
+
+// ---------------------------------------------------------------------------
+// Movement
+// ---------------------------------------------------------------------------
+
+priv fn cubic_out(t: f32) -> f32 {
+    let u = 1.0 - t
+    1.0 - u * u * u
+}
+
+priv fn cubic_in_out(t: f32) -> f32 {
+    if t < 0.5 { return 4.0 * t * t * t }
+    let u = 2.0 - 2.0 * t
+    1.0 - u * u * u / 2.0
+}
+
+/// `v` on its way to 1 or 0, `by` of it at a time.
+priv fn nearer(v: f32, on: bool, by: f32) -> f32 { if on { std.f32.min(v + by, 1.0) } else { std.f32.max(v - by, 0.0) } }
+
+/// Moves on everything that moves by itself. True while there is more to come.
+priv fn Home.step(mut e: Home, now: u64) -> bool {
+    // After a rest the first step is that of one frame.
+    let took: f32 = if e.last == 0 { 0.008 } else { std.f32.min(std.num.min<u64>(now - std.num.min<u64>(e.last, now), 1_000_000_000).to_f32() / 1.0e9, 0.05) }
+    e.last = now
+    let dt: f32 = if e.still { 1000.0 } else { took }
+    let more = false
+    let open = e.view.settings || e.view.welcome
+    let was = e.slide
+    e.slide = nearer(e.slide, open, dt / 0.18)
+    if e.slide != was { e.lay = true }
+    e.view.open = if open { cubic_out(e.slide) } else { 1.0 - cubic_out(1.0 - e.slide) }
+    more = more || e.slide != (if open { 1.0 } else { 0.0 })
+
+    let resting = e.view.over is .None && e.view.drag is .None && e.view.hot is .None && e.aim == .No
+    e.view.rest = nearer(e.view.rest, resting, dt / 0.14)
+    more = more || e.view.rest != (if resting { 1.0 } else { 0.0 })
+    for i in 0..e.view.screens.len() {
+        let on = e.view.over is .Some(o) && o == i
+        e.view.copy[i] = nearer(e.view.copy[i], on, dt / 0.12)
+        let there = !e.view.walls[i].is_none()
+        e.view.shine[i] = nearer(e.view.shine[i], there, dt / 0.25)
+        more = more || e.view.copy[i] != (if on { 1.0 } else { 0.0 }) || e.view.shine[i] != (if there { 1.0 } else { 0.0 })
+    }
+    for i in 0..e.view.tiles.len() {
+        let away = e.view.hot is .Some(o) && o != i
+        e.view.tiles[i].dim = nearer(e.view.tiles[i].dim, away, dt / 0.12)
+        more = more || e.view.tiles[i].dim != (if away { 1.0 } else { 0.0 })
+    }
+    if e.view.welcome && !e.still {
+        if e.demo == 0 { e.demo = now }
+        e.view.play = played(((now - e.demo) % 5_400_000_000).to_f32() / 1.0e9)
+        more = true
+    } else {
+        e.view.play = Play {}
+        e.demo = 0
+    }
+    if !more { e.last = 0 }
+    more
+}
+
+/// The first run plays a capture: the region dragged out of a corner, the bar, Copy, and the card
+/// that says it worked. `at` is how many seconds in.
+priv fn played(at: f32) -> Play {
+    Play {
+        grown: cubic_in_out(part_of(at, 0.5, 1.1))
+        lens: 1.0 - part_of(at, 1.65, 0.12)
+        bar: part_of(at, 1.7, 0.12)
+        to_copy: cubic_in_out(part_of(at, 2.1, 0.6))
+        card: part_of(at, 2.85, 0.15)
+        all: part_of(at, 0.0, 0.2) - part_of(at, 5.1, 0.3)
+    }
+}
+
+priv fn part_of(at: f32, from: f32, takes: f32) -> f32 { std.f32.clamp((at - from) / takes, 0.0, 1.0) }
+
+/// Lays the page out for the window and what settings leave of it.
+priv fn Home.place(mut e: Home) {
+    let w = e.view.w
+    let body = box(0.0, TITLE_H, w, std.f32.max(e.view.h - TITLE_H, 100.0))
+    let beside = w >= PANEL_BESIDE
+    let z = page_scale(body.w, body.h)
+    let gap = PANEL_GAP * z
+    let wide = std.f32.min(PANEL_W * z, body.w - gap * 2.0)
+    let out = (wide + gap) * e.view.open
+    e.view.z = z
+    e.view.beside = beside
+    e.view.panel = snapped(box(w - out, body.y, wide, body.h - gap), e.view.px)
+    if e.view.screens.len() == 0 { return }
+    let now = if beside { box(0.0, body.y, w - out, body.h) } else { body }
+    let open = e.view.settings || e.view.welcome
+    let end = if beside && open { box(0.0, body.y, w - wide - gap, body.h) } else { body }
+    let bounds = e.view.screens[0]
+    for a in e.view.screens { bounds = bounds.around(a) }
+    if e.view.welcome {
+        let mid = now.x + now.w / 2.0
+        let room = box(0.0, 0.0, now.w - 60.0 * z, now.h - 52.0 * z)
+        let h = Map.new(bounds, room.w, room.h, mid, now.y).all().h
+        e.view.plan = Plan { k: z, map: Map.new(bounds, room.w, room.h, mid, now.y + (now.h - h) * 0.46) }
+        return
+    }
+    let shapes: Vec<f32> = []
+    let tiles: Vec<Tile> = []
+    for i in 0..std.num.min<u64>(e.list.len(), 6) {
+        let r = e.list[i]
+        let size = e.sizes(r.id)
+        shapes.push(std.f32.clamp(size.0.to_f32() / std.f32.max(size.1.to_f32(), 1.0), 0.75, 2.6))
+        let dim: f32 = 0.0
+        for t in e.view.tiles { if t.id == r.id { dim = t.dim } }
+        // One from a display that is no longer there has no place on the map.
+        let at = r.at
+        if r.at is .Some(a) { if bounds.overlap(a) != .Some(a) { at = .None } }
+        tiles.push(Tile { id: r.id, w: size.0, h: size.1, at, dim, pic: if e.tiled[i].id == r.id { slot_id(TILE_SLOT + i.to_u32()) } else { ui.ImageId.none() } })
+    }
+    e.view.tiles = tiles
+    e.view.plan = Plan.new(body, now, end, bounds, shapes)
+}
+
+/// How large capture `id` is.
+priv fn Home.sizes(e: Home, id: u64) -> (u32, u32) {
+    for r in e.list { if r.id == id { return (r.w, r.h) } }
+    (1, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------
+
+priv fn Home.send(mut e: Home, slot: u32, p: Pic) -> ui.ImageId needs { ui.WindowHost } {
+    let .Some(s) = ui.ExternalSlot.new(slot) else { return ui.ImageId.none() }
+    if p.w == 0 || p.h == 0 || !e.pane.sh.upload_external(s, p.px, p.w.to_u64(), p.h.to_u64(), .Bgra8) { return ui.ImageId.none() }
+    e.pane.dirty = true
+    ui.ImageId.external(s)
+}
+
+/// How large a picture at `r` is, in pixels.
+priv fn Home.pixels(e: Home, r: ui.Rect) -> (u32, u32) {
+    (std.num.max<u32>(std.f32.round(r.w * e.scale).to_u32(), 1), std.num.max<u32>(std.f32.round(r.h * e.scale).to_u32(), 1))
+}
+
+/// Brings the pictures up to date. What is there already is stretched until the page has come to
+/// rest; then it is made again pixel for pixel.
+priv fn Home.paint(mut e: Home, resting: bool) needs { Proc, ui.WindowHost } {
+    for i in 0..e.view.screens.len() {
+        let z = e.pixels(e.view.display(i))
+        if e.hung[i] == z || (!resting && e.hung[i].0 != 0) { continue }
+        for n in 0..e.walls.len() {
+            if e.walls[n].at != e.view.screens[i] { continue }
+            let small = z.0 < e.walls[n].pic.w && z.1 < e.walls[n].pic.h
+            let id = if small { e.send(WALL_SLOT + i.to_u32(), e.walls[n].pic.fitted(z.0, z.1)) } else { e.send(WALL_SLOT + i.to_u32(), e.walls[n].pic.clone()) }
+            e.view.walls[i] = id
+            e.hung[i] = z
+        }
+    }
+    let n = std.num.min<u64>(std.num.min<u64>(e.view.tiles.len(), e.view.plan.tiles.len()), 6)
+    for i in 0..n {
+        let z = e.pixels(e.view.plan.tiles[i])
+        let id = e.view.tiles[i].id
+        let want = OnCard { id, w: z.0, h: z.1 }
+        if e.tiled[i] == want || (!resting && e.tiled[i].id == id) { continue }
+        let p = e.small(id, z, true)
+        if p.w == 0 { continue }
+        e.view.tiles[i].pic = e.send(TILE_SLOT + i.to_u32(), p)
+        e.tiled[i] = want
+    }
+    // The two that can be lit on the map.
+    e.view.newest = .None
+    for i in 0..e.view.tiles.len() {
+        if e.view.tiles[i].at is .Some(a) {
+            if e.on_the_map(e.view.tiles[i].id, a, NEWEST_SLOT, resting) { e.view.newest = .Some(Lit { at: a, pic: slot_id(NEWEST_SLOT) }) }
+            break
+        }
+    }
+    e.view.shown = .None
+    if e.view.hot is .Some(i) { if i < e.view.tiles.len() { if e.view.tiles[i].at is .Some(a) {
+        if e.on_the_map(e.view.tiles[i].id, a, SHOWN_SLOT, true) { e.view.shown = .Some(Lit { at: a, pic: slot_id(SHOWN_SLOT) }) }
+    } } }
+    let shade = e.view.k.p.shade.to_u32()
+    if e.lights != shade && e.view.over is .Some(_) {
+        e.lights = shade
+        let list = light_pics(e.view.k.shade())
+        for i in 0..list.len() { let _ = e.send(LIGHT_SLOT + i.to_u32(), list[i]) }
+    }
+    if e.view.picking is .Some(_) {
+        if !e.hues {
+            e.hues = true
+            let _ = e.send(HUE_SLOT, hue_pic())
+        }
+        if e.hue != e.view.hsv.h {
+            e.hue = e.view.hsv.h
+            let _ = e.send(SHADE_SLOT, shade_pic(e.hue))
+        }
+    }
+}
+
+/// The small copy of capture `id` made this large, cut to that shape; nothing while it is being
+/// made in the background.
+priv fn Home.small(e: Home, id: u64, z: (u32, u32), cut: bool) -> Pic needs { Proc } {
+    for r in e.list {
+        if r.id != id { continue }
+        return r.shot.with({ mut k =>
+            if k.thumb.w == 0 && k.folded.len() > 0 { k.thumb = Pic.from_file(k.folded) ?? Pic {} }
+            if k.thumb.w == 0 { Pic {} } else if cut { k.thumb.cut_to(z.0, z.1) } else { k.thumb.fitted(z.0, z.1) }
+        }) ?? Pic {}
+    }
+    Pic {}
+}
+
+/// Has the picture of capture `id` ready in `slot` for its place on the map.
+priv fn Home.on_the_map(mut e: Home, id: u64, at: Area, slot: u32, resting: bool) -> bool needs { Proc, ui.WindowHost } {
+    let z = e.pixels(e.view.region(at))
+    let have = if slot == NEWEST_SLOT { e.newest } else { e.shown }
+    let want = OnCard { id, w: z.0, h: z.1 }
+    if have == want || (!resting && have.id == id) { return true }
+    let p = e.small(id, z, false)
+    if p.w == 0 { return false }
+    let _ = e.send(slot, p)
+    if slot == NEWEST_SLOT { e.newest = want } else { e.shown = want }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// Draws what changed. Gives the time of the next change that comes by itself, 0 for none.
+pub fn Home.show(mut e: Home) -> u64 needs { Win, Proc, ui.WindowHost } {
+    if e.pane.window != 0 {
+        let files = Proc.prop(e.pane.window, DROPPED)
+        if files != 0 {
+            let _ = Win.set_prop(e.pane.window, DROPPED, 0)
+            let path = dropped_file(files)
+            if path.len() > 0 { e.errands.push(.OpenFile { path }) }
+        }
+    }
+    if e.pane.ticking && !e.pane.ticked { return 0 }
+    if e.pane.window != 0 && Win.minimised(e.pane.window) != 0 { return 0 }
+    let size = e.pane.sh.pixel_size()
+    if size.w < 64 || size.h < 64 { return 0 }
+    let now = std.perf.now_ns()
+    let scale = e.pane.scale()
+    if size.w != e.w || size.h != e.h || scale != e.scale {
+        e.size_at = if e.w == 0 { 0 } else { now }
+        e.w = size.w
+        e.h = size.h
+        e.scale = scale
+        e.pane.at_scale(scale)
+        e.view.px = 1.0 / scale
+        e.view.w = size.w.to_f32() / scale
+        e.view.h = size.h.to_f32() / scale
+        e.view.picking = .None
+        e.lay = true
+        e.pane.dirty = true
+    }
+    let tip = e.pane.tip(now)
+    // The Tab key moves on without the pointer.
+    if e.pane.dirty { e.look() }
+    if e.bar.watch(e.pane.window) { e.pane.dirty = true }
+    e.view.buttons = e.bar.looks
+    let moving = e.step(now)
+    // The last step of a movement has to be seen as well.
+    if moving || e.moved { e.pane.dirty = true }
+    e.moved = moving
+    let settled = e.size_at == 0 || now >= e.size_at + SETTLED
+    if settled && e.size_at != 0 {
+        e.size_at = 0
+        e.pane.dirty = true
+    }
+    if e.pane.dirty {
+        if e.lay {
+            e.lay = false
+            e.place()
+        }
+        let sliding = e.slide != 0.0 && e.slide != 1.0
+        e.paint(settled && !sliding)
+    }
+    let _ = e.pane.draw(e.view, moving, draw_home)
+    let takes: Vec<ui.Rect> = []
+    if e.pane.scene.rect_of(settings_id()) is .Some(r) { takes.push(r) }
+    e.bar.tell(mut e.pane, e.view.k.p.light, takes)
+    // Pictures that came in while it was drawn, and the logo.
+    if e.pane.dirty { let _ = e.pane.draw(e.view, false, draw_home) }
+    if e.pane.ticking { return tip }
+    sooner(tip, if e.size_at != 0 { e.size_at + SETTLED } else { 0 })
+}
+
+/// The first of the files let go over a window.
+priv fn dropped_file(files: u64) -> str needs { Win } {
+    let room = std.Vec.filled(2048, 0u16)
+    let n = Win.drop_name(files, 0, mut room, 2048)
+    Win.drop_done(files)
+    if n == 0 { "" } else { from_wide(room) }
+}
+
+test "keys become shortcuts" {
+    assert test_key(120, 3) == .Some(Hotkey { ctrl: true, shift: true, vk: 0x58 })
+    assert test_key(120, 2) == .None && test_key(63236, 0) == .Some(Hotkey { vk: 0x70 }) && test_key(27, 1) == .None
+    assert test_key(63232, 9) == .Some(Hotkey { ctrl: true, win: true, vk: 0x26 })
+}
+
+priv fn test_key(a: i32, mods: u32) -> Option<Hotkey> { hotkey_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a, b: 0, t_ns: 0 }) }
+
+test "the first run plays a capture" {
+    let a = played(0.3)
+    assert a.grown == 0.0 && a.bar == 0.0 && a.all == 1.0
+    let b = played(2.0)
+    assert b.grown == 1.0 && b.lens == 0.0 && b.bar == 1.0 && b.to_copy == 0.0 && b.card == 0.0
+    let c = played(4.0)
+    assert c.to_copy == 1.0 && c.card == 1.0 && c.all == 1.0
+    assert played(5.4).all == 0.0
+}

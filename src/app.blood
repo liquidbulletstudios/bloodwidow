@@ -1,0 +1,1584 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The program itself: it sits in the tray, hears what the user and Windows want, and ties the
+/// windows together.
+namespace bloodwidow
+
+/// What one part of the program asks of another. A picture in here is held by it; whoever carries
+/// it out passes that on or lets go.
+pub enum Action {
+    /// Freeze the screen and let the user select.
+    Capture
+    /// Let the user select what to read text or a code from.
+    Read
+    /// The same with this much already selected.
+    CaptureArea { at: Area }
+    /// Copy the display with the pointer on it.
+    Display
+    /// Copy the area of the last capture again.
+    Again
+    /// Record a video, or end the one there is.
+    Film
+    DisplayAt { at: Area }
+    Home
+    Settings
+    Quit
+    Copy { shot: Shot, at: Option<Area> }
+    Edit { shot: Shot }
+    Pin { shot: Shot, at: Option<Area> }
+    Say { m: Message }
+    AskFile { owner: u64 }
+    Open { path: str }
+    Paste
+}
+
+/// A capture from this session, kept in memory only, so that the main window can offer it again.
+@derive(Copy)
+pub struct Recent { id: u64, shot: Shot, at: Option<Area> = .None, made: u64 = 0, w: u32 = 0, h: u32 = 0 }
+
+pub struct App {
+    settings: Settings
+    look: Look
+    host: Host
+    freezer: Freezer
+    overlay: Overlay
+    toast: Toast
+    /// The sound of a capture, once it was wanted.
+    sound: Vec<u8> = []
+    pins: Vec<Pin> = []
+    /// The area that is being scrolled: one at most.
+    scrolls: Vec<Scroll> = []
+    /// The recording there is: one at most.
+    films: Vec<Film> = []
+    /// Every editor lives in a box, so that it can draw while Windows has it resized.
+    editors: Vec<u64> = []
+    next_editor: u64 = 1
+    /// File dialogs that were not answered yet.
+    asking: u64 = 0
+    /// The thread that shows them.
+    asker: u32 = 0
+    /// The main window, in a box as well; 0 while it is closed.
+    home: u64 = 0
+    /// Listens for the shortcuts Windows won't give away.
+    helper: Helper = Helper {}
+    /// The capture screen has yet to get the colours that are being tried out.
+    stale: bool = false
+    /// Settings that changed are written then.
+    save_at: u64 = 0
+    recent: Vec<Recent> = []
+    next_id: u64 = 1
+    actions: Vec<Action> = []
+    /// Work for the background, until `hand_out` passes it on.
+    jobs: Vec<Job> = []
+    /// There is no background: no threads were to be had.
+    alone: bool = false
+    /// The program runs at high priority until then: Windows favours what is in front, a game
+    /// above all, and a capture would queue behind it.
+    busy_until: u64 = 0
+    /// What is kept to make captures quick is let go of then.
+    rest_at: u64 = 0
+    /// When to see whether it is time to ask for the newest version, and one the user has yet to hear of.
+    news_at: u64 = 0
+    newer: u64 = 0
+    /// The version whose installer is being fetched or is running, 0 when none is.
+    updating: u64 = 0
+    /// When the shortcut being carried out was pressed, for the trace.
+    pressed: u64 = 0
+    /// The displays changed during a capture.
+    moved: bool = false
+    /// Windows changes a display's scale in several steps, in any order: a last look is taken then,
+    /// and how often another one follows.
+    settle_at: u64 = 0
+    settles: u32 = 0
+    misfit: bool = false
+    over: bool = false
+    /// How often the program woke up.
+    turns: u64 = 0
+    /// Says on the console what happens when (`BLOODWIDOW_TRACE`).
+    trace: bool = false
+    /// When the memory of the last capture was let go of.
+    emptied: u64 = 0
+    /// Memory that the runtime set aside is given back.
+    dozing: bool = false
+    /// Nothing happened for a while: every longer sleep begins with an empty RAM.
+    quiet: bool = false
+    /// The keys before a shortcut are listened for, which is only done while a picture is held.
+    watching: bool = false
+    watch_until: u64 = 0
+    /// When that begins, 0 when it isn't to come.
+    quiet_at: u64 = 0
+    quiet_after: u64 = QUIET_AFTER
+    /// When that is due again, 0 when not.
+    doze_at: u64 = 0
+    trial: bool = false
+}
+
+/// How long the newest capture keeps its pixels before living on as a PNG, how many captures are
+/// remembered, and how much memory they may take together.
+priv const RAW_FOR: u64 = 60_000_000_000
+priv const RECENT_MAX: u64 = 6
+priv const PINS_MAX: u64 = 9
+priv const EDITORS_MAX: u64 = 4
+priv const SAVE_AFTER: u64 = 600_000_000
+priv const RECENT_BYTES: u64 = 50_331_648
+priv const REST_AFTER: u64 = 6_000_000_000
+/// How long the keys before a shortcut are listened for after a picture was last held.
+priv const WATCH_FOR: u64 = 8_000_000_000
+/// How long no picture is held anew after the keys before a shortcut went down.
+priv const NIGH_FOR: u64 = 1_500_000_000
+/// And how long it stays quick to the last tenth of a millisecond after that.
+priv const QUIET_AFTER: u64 = 120_000_000_000
+priv const BUSY_FOR: u64 = 400_000_000
+priv const SETTLE_AFTER: u64 = 400_000_000
+
+/// The earlier of two times, where 0 is never.
+priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min<u64>(a, b) } }
+
+/// Whether Windows' apps are light.
+priv fn apps_light() -> bool needs { Proc } {
+    let words: [u32; 4] = [0, 0, 0, 0]
+    let _ = Proc.appearance(mut words, 4)
+    words[0] & 1 != 0
+}
+
+priv fn look_of(s: Settings) -> Look needs { Proc } {
+    let light = match s.theme { .Light => true, .Dark => false, .System => apps_light() }
+    Look.new(light, s.colours, false)
+}
+
+/// None when Windows gives no window to draw in, and `host` is left open then; `tries` is how often
+/// that was so before.
+pub fn App.open(trial: bool, mut host: Host, tries: u64) -> Option<App> needs { All } {
+    let t0 = std.perf.now_ns()
+    let _ = Win.dpi_context(-4)
+    register_type()
+    let settings = Settings.load()
+    let look = look_of(settings)
+    let t1 = std.perf.now_ns()
+    let freezer = Freezer.open()
+    let t2 = std.perf.now_ns()
+    tidy()
+    if std.sys.Env.var_non_empty("BLOODWIDOW_FAKE") is .Some(f) {
+        freezer.fake = true
+        // A picture to put on the made-up desktop.
+        let bytes: Vec<u8> = if f.len() > 1 { try { std.sys.Fs.read(f)? } catch { _ => [] } } else { [] }
+        if Pic.from_file(bytes) is .Some(p) { for i in 0..freezer.screens.len() { freezer.screens[i].fake_with(p) } }
+    }
+    // A test copy can capture for real without anybody seeing it.
+    let quiet_after = if trial { std.num.parse_u64_radix(std.sys.Env.var_non_empty("BLOODWIDOW_QUIET") ?? "120", 10) ?? 120 } else { 120 }
+    let unseen = trial && std.sys.Env.var_non_empty("BLOODWIDOW_UNSEEN") is .Some(_)
+    // A test can have the first few times go wrong.
+    let late = trial && tries < (std.num.parse_u64_radix(std.sys.Env.var_non_empty("BLOODWIDOW_LATE") ?? "0", 10) ?? 0)
+    let opened: Option<Overlay> = if late { .None } else { Overlay.open(mut freezer, look, trial, unseen) }
+    let .Some(overlay) = move opened else {
+        freezer.close()
+        return .None
+    }
+    // A test on a desktop nobody sees can have Windows' pointer carry the magnifier too.
+    if trial && !unseen && std.sys.Env.var_non_empty("BLOODWIDOW_RIDE") is .Some(_) { overlay.rides = true }
+    let t3 = std.perf.now_ns()
+    tidy()
+    let .Some(toast) = Toast.open(look, trial) else { return .None }
+    let t4 = std.perf.now_ns()
+    let a = App { settings, look, host: std.mem.replace(mut host, Host {}), freezer: move freezer, overlay: move overlay, toast: move toast, trial, trace: std.sys.Env.var_non_empty("BLOODWIDOW_TRACE") is .Some(_) }
+    let small = a.tray_logo()
+    let _ = a.host.tray(small)
+    a.hotkeys()
+    a.overlay.warm(mut a.freezer)
+    a.rest_at = std.perf.now_ns() + REST_AFTER
+    a.note("(host ${ms(t0, t1)}, displays ${ms(t1, t2)}, capture window ${ms(t2, t3)}, card ${ms(t3, t4)}, once through ${ms(t4, std.perf.now_ns())})")
+    a.quiet_after = quiet_after * 1_000_000_000
+    if has_news() { a.news_at = std.perf.now_ns() + (if trial { 300_000_000 } else { NEWS_FIRST }) }
+    a.note("ready after ${ms(t0, std.perf.now_ns())}, clipboard ${if a.host.mute { "left alone" } else { "in use" }}")
+    .Some(a)
+}
+
+pub fn App.note(a: App, s: str) needs { std.sys.Stdio } { if a.trace { say("  ${std.perf.now_ns() / 1_000_000 % 100_000} $s") } }
+
+/// Registers the shortcuts afresh. What Windows or another program keeps goes to the helper.
+pub fn App.hotkeys(mut a: App) needs { All } {
+    a.host.free_hotkeys()
+    let rest: Vec<Bind> = []
+    let all: Vec<Hotkey> = []
+    for d in DEEDS { for k in a.settings.keys_of(d) { all.push(k) } }
+    for i in 0..all.len() {
+        let k = all[i]
+        if !a.host.hotkey(i.to_i32() + 1, k) { rest.push(Bind { id: i.to_u32() + 1, key: k }) }
+    }
+    if rest.len() > 0 { a.note("for the helper: ${orders_of(rest)}") }
+    if !a.helper.tell(a.host.hwnd, orders_of(rest)) {
+        let names = ""
+        for b in rest { names.push("${if names.len() > 0 { ", " } else { "" }}${b.key.text()}") }
+        a.actions.push(.Say { m: Message.plain("Hotkey unavailable", "$names can't be used.") })
+    }
+}
+
+/// Listens for the next combination instead of carrying any out, or goes back to that.
+priv fn App.record(mut a: App, on: bool) needs { All } {
+    if !on { return a.hotkeys() }
+    a.host.free_hotkeys()
+    // Without it the window still hears all that Windows lets through.
+    let _ = a.helper.tell(a.host.hwnd, "record")
+}
+
+/// What a second copy, or the command line, asked for.
+pub fn App.command(mut a: App, words: str) needs { All } {
+    match words {
+        "--background" | "-b" => {}
+        "--capture" | "-c" => a.actions.push(.Capture)
+        "--fullscreen" | "-f" => a.actions.push(.Display)
+        "--last" | "-l" => a.actions.push(.Again)
+        "--record" | "-r" => a.actions.push(.Film)
+        "--text" | "-t" => a.actions.push(.Read)
+        "--settings" => a.actions.push(.Settings)
+        "--quit" => a.actions.push(.Quit)
+        "--test-toast" => a.actions.push(.Say { m: Message.plain("Test toast", "Swipe me to the right.") })
+        "" => a.actions.push(.Home)
+        _ => {
+            if words.starts_with("--updated=") {
+                a.updated(words[10..words.len()])
+                return
+            }
+            // Pictures of every open window, for tests.
+            if a.trial && words == "--count" {
+                let n = a.overlay.pane.frames + a.toast.pane.frames
+                for i in 0..a.pins.len() { n += a.pins[i].pane.frames }
+                for raw in a.editors { n += std.hot.try_with_box_mut<Editor, u64>(raw, { mut e => e.pane.frames }) ?? 0 }
+                n += std.hot.try_with_box_mut<Home, u64>(a.home, { mut h => h.pane.frames }) ?? 0
+                a.note("woke ${a.turns} drew $n")
+                let why = std.hot.try_with_box_mut<Home, str>(a.home, { mut h => "main window: ${h.pane.why()}" }) ?? ""
+                for raw in a.editors { why.push(std.hot.try_with_box_mut<Editor, str>(raw, { mut e => " editor: ${e.pane.why()}, hand ${e.grab != .No}" }) ?? "") }
+                for i in 0..a.pins.len() { why.push(" pin: ${a.pins[i].pane.why()}") }
+                if a.overlay.live {
+                    let st = a.overlay.stage
+                    match st.sel.sel { .Some(r) => why.push(" selection ${r.x}, ${r.y}, ${r.w}, ${r.h}"), .None => why.push(" no selection") }
+                    why.push(", pointer ${st.sel.cursor.x}, ${st.sel.cursor.y}, fields ${st.wide} ${st.tall}, typing ${!a.overlay.pane.scene.focused().is_none()}, colour ${if st.copied is .Some(c) { hex(c) } else { "-" }}")
+                }
+                if why.len() > 0 { a.note("busy with $why") }
+            } else if a.trial && words.starts_with("--swift ") {
+                // "Faster freeze" on or off while it runs, for tests.
+                a.settings.swift = words == "--swift on"
+            } else if a.trial && words.starts_with("--shot ") {
+                let path = words[7..words.len()].clone()
+                a.picture(path)
+            } else if a.trial && words.starts_with("--keep ") {
+                // The newest capture as a file, and what the card shows of it.
+                if a.recent.len() > 0 {
+                    let path = words[7..words.len()]
+                    let _ = write_picture(a.recent[0].shot, "$path.png")
+                    let small = a.recent[0].shot.pic().tile(0.8, 1.7, 64)
+                    let _ = try { std.sys.Fs.write("$path-small.png", small.to_png())?; true } catch { _ => false }
+                    a.note("kept ${small.w} x ${small.h}")
+                }
+            } else if a.trial && words == "--try-paste" {
+                match a.host.paste() {
+                    .Some(p) => say("pasted ${p.w} x ${p.h}, first pixel ${p.px[2]} ${p.px[1]} ${p.px[0]} ${p.px[3]}")
+                    .None => say("pasted nothing")
+                }
+            } else {
+                a.actions.push(.Open { path: words.clone() })
+            }
+        }
+    }
+}
+
+priv fn App.picture(a: App, path: str) needs { All } {
+    if a.overlay.live { let _ = a.overlay.pane.sh.screenshot("$path-capture.png") }
+    if a.toast.up { let _ = a.toast.pane.sh.screenshot("$path-card.png") }
+    let _ = std.hot.try_with_box_mut<Home, bool>(a.home, { mut h => h.pane.sh.screenshot("$path-home.png") })
+    for i in 0..a.pins.len() { let _ = a.pins[i].pane.sh.screenshot("$path-pin$i.png") }
+    for i in 0..a.scrolls.len() { let _ = a.scrolls[i].remote.pane.sh.screenshot("$path-remote.png") }
+    if a.films.len() > 0 { for i in 0..a.films[0].remote.len() { let _ = a.films[0].remote[i].pane.sh.screenshot("$path-remote.png") } }
+    for i in 0..a.editors.len() { let _ = std.hot.try_with_box_mut<Editor, bool>(a.editors[i], { mut e => e.pane.sh.screenshot("$path-edit$i.png") }) }
+    a.note("pictures taken")
+}
+
+pub fn App.busy(mut a: App) needs { Win } {
+    if a.busy_until == 0 { let _ = Win.priority(Win.me(), 0x80) }
+    a.busy_until = std.perf.now_ns() + BUSY_FOR
+}
+
+/// What shortcut number `n` is for; they are numbered as `hotkeys` hands them out.
+priv fn App.deed_of(a: App, n: u64) -> Deed {
+    let last: u64 = 0
+    for d in DEEDS {
+        last += a.settings.keys_of(d).len()
+        if n <= last { return d }
+    }
+    .Region
+}
+
+/// What the hidden window heard. True when there was something.
+priv fn App.listen(mut a: App) -> bool needs { All } {
+    if !a.host.mail() { return false }
+    a.rouse()
+    let heard = a.host.take()
+    let nth: u64 = 0
+    for n in heard.0 {
+        match n.kind {
+            .Hotkey => {
+                if n.a == ESC_ID.to_u64() {
+                    let _ = a.end_scroll(false, "called off")
+                    continue
+                }
+                a.pressed = n.at
+                a.busy()
+                a.actions.push(match a.deed_of(n.a) { .Region => .Capture, .Display => .Display, .Again => .Again, .Read => .Read, .Film => .Film })
+            }
+            .Soon => a.expect()
+            .Stir => a.stir()
+            .Near => a.near(n.a)
+            .Film => a.film_said(n.a, n.at)
+            .Tray => {
+                if n.a == 1 {
+                    a.actions.push(.Home)
+                } else {
+                    match a.host.menu(["Select a region", "Copy full display", "Copy the last area again", "Copy text or QR code", if a.films.len() > 0 { "Stop recording" } else { "Record a video" }, "", "Open Blood Widow", "Settings…", "", "Quit Blood Widow"]) {
+                        1 => a.actions.push(.Capture)
+                        2 => a.actions.push(.Display)
+                        3 => a.actions.push(.Again)
+                        4 => a.actions.push(.Read)
+                        5 => a.actions.push(.Film)
+                        7 => a.actions.push(.Home)
+                        8 => a.actions.push(.Settings)
+                        10 => a.actions.push(.Quit)
+                        _ => {}
+                    }
+                }
+            }
+            .Command => {
+                a.command(heard.1[nth])
+                nth += 1
+            }
+            // The frozen picture stays up; what is under it is looked at afterwards.
+            .Displays => {
+                if a.overlay.live { a.moved = true } else { a.displays() }
+                a.scaled()
+                a.settle()
+            }
+            .Scales => {
+                a.scaled()
+                a.settle()
+            }
+            .Theme => {
+                if n.a == 0x14 {
+                    a.walls()
+                } else if a.look.p != look_of(a.settings).p || a.toast.still != animations_off() {
+                    a.dress()
+                }
+            }
+            .Awake => a.freezer.reconnect()
+            .Taskbar => { let _ = a.host.tray(Pic {}) }
+            .News => {
+                a.note("newest version ${version_text(n.a)}")
+                if n.a > version_number(VERSION) && a.settings.news {
+                    a.newer = n.a
+                    a.news_at = std.perf.now_ns()
+                }
+            }
+            .Update => a.update_step(n.a)
+            .Quit => a.actions.push(.Quit)
+            .Recorded => { let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h => h.recorded(unpacked(n.a)) }) }
+            .Done => {}
+        }
+    }
+    true
+}
+
+/// Displays came, went or changed: everything about them is made afresh.
+priv fn App.displays(mut a: App) needs { All } {
+    a.moved = false
+    a.freezer.reopen()
+    a.overlay.fit(a.freezer)
+    let _ = a.freezer.attach(a.overlay.pane.window)
+    a.overlay.clean()
+    a.overlay.warm(mut a.freezer)
+    if a.home != 0 {
+        let list = a.screens()
+        let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h => h.set_screens(list) })
+        a.walls()
+    }
+    a.note("displays: ${a.freezer.screens.len()}, ${a.freezer.bounds.w} x ${a.freezer.bounds.h}")
+}
+
+/// Takes in another scale (Settings > System > Display in Windows) wherever the old one is still in
+/// use. The main window, editors and pins see to it themselves. Costs next to nothing when all is
+/// as it was, so every capture asks as well.
+priv fn App.scaled(mut a: App) needs { All } {
+    let other = a.freezer.rescale()
+    if other || !a.overlay.fits(a.freezer) {
+        a.overlay.fit(a.freezer)
+        if a.overlay.live {
+            a.overlay.pane.dirty = true
+        } else {
+            a.overlay.clean()
+            a.rest_at = std.perf.now_ns() + REST_AFTER
+        }
+        a.note("scale taken in: ${a.freezer.screens.len()} displays, capture window ${a.overlay.pane.scale()}, fits ${a.overlay.fits(a.freezer)}")
+    }
+    if other { a.host.retray(a.tray_logo()) }
+    a.toast.refit(a.settings)
+    a.misfit = !a.overlay.fits(a.freezer) || a.toast.shifted()
+}
+
+/// Looks again a moment later, and once more after that.
+priv fn App.settle(mut a: App) {
+    a.settle_at = std.perf.now_ns() + SETTLE_AFTER
+    a.settles = 2
+}
+
+priv fn App.tray_logo(a: App) -> Pic { logo(if a.freezer.screens.len() > 0 && a.freezer.screens[0].scale > 1.0 { 32 } else { 16 }, true) }
+
+/// The colours again, after a change here or in Windows.
+pub fn App.dress(mut a: App) needs { All } {
+    a.look = look_of(a.settings)
+    a.stale = false
+    a.overlay.stage.still = animations_off()
+    a.overlay.dress(a.look)
+    a.dress_windows()
+}
+
+/// The same for all but the capture screen, which takes longest.
+priv fn App.dress_windows(mut a: App) needs { All } {
+    a.toast.still = animations_off()
+    a.toast.dress(a.look)
+    let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h => h.dress(a.look) })
+    for i in 0..a.pins.len() { a.pins[i].dress(a.look) }
+    for raw in a.editors { let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => e.dress(a.look) }) }
+}
+
+// ---------------------------------------------------------------------------
+// The main window
+// ---------------------------------------------------------------------------
+
+/// The displays there are.
+priv fn App.screens(a: App) -> Vec<Area> {
+    let list: Vec<Area> = []
+    for i in 0..a.freezer.screens.len() { list.push(a.freezer.screens[i].rect) }
+    list
+}
+
+/// Opens the main window, or brings it to the front.
+priv fn App.show_home(mut a: App, settings: bool) needs { All } {
+    if a.overlay.live { return }
+    if a.home != 0 {
+        let window = std.hot.try_with_box_mut<Home, u64>(a.home, { mut h =>
+            if settings { h.show_settings() }
+            h.pane.window
+        }) ?? 0
+        if Win.minimised(window) != 0 { let _ = Win.show(window, 9) }
+        take_keyboard(window, a.trial)
+        return
+    }
+    let t0 = std.perf.now_ns()
+    a.busy()
+    let list = a.screens()
+    match move Home.open(a.look, a.settings, list, a.recent, settings, a.trial) {
+        .Some(h) => {
+            let e = move h
+            e.view.snip_off = snip_is_off(a.trial)
+            e.view.has_news = has_news()
+            a.note("main window open after ${ms(t0, std.perf.now_ns())}, ${e.w} x ${e.h}")
+            a.home = std.hot.box_new<Home>(move e)
+            a.walls()
+        }
+        .None => a.actions.push(.Say { m: Message.plain("Can't open the window", "Close another window of Blood Widow first.") })
+    }
+}
+
+/// Closes the main window. The next capture waits until it is off the screen.
+priv fn App.leave_home(mut a: App) needs { All } {
+    if a.home == 0 { return }
+    let recording = std.hot.try_with_box_mut<Home, bool>(a.home, { mut h =>
+        h.close()
+        h.view.recording is .Some(_)
+    }) ?? false
+    let _ = std.hot.try_box_drop<Home>(a.home)
+    a.home = 0
+    a.overlay.closed = std.perf.now_ns()
+    a.rest_at = a.overlay.closed + REST_AFTER
+    if recording { a.record(false) }
+    if a.stale { a.dress() }
+    a.note("main window closed")
+}
+
+/// Has the desktop pictures read for the main window.
+priv fn App.walls(mut a: App) needs { All } {
+    if a.home == 0 { return }
+    let list = a.screens()
+    if a.freezer.fake {
+        let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h => for r in list { h.hang(Wall { at: r, pic: sample_wall(1280, 720, r.x == 0) }) } })
+        return
+    }
+    let folder = std.sys.Env.var_non_empty("APPDATA") ?? ""
+    a.jobs.push(.Walls { list, spare: "$folder\\Microsoft\\Windows\\Themes\\TranscodedWallpaper" })
+}
+
+/// Tells the main window which captures there are.
+priv fn App.list_home(mut a: App) needs { All } {
+    let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h => h.set_list(a.recent) })
+}
+
+/// The settings as the main window has them become the program's own; `soon` when there is more
+/// to come, as with a colour being dragged.
+priv fn App.take_settings(mut a: App, soon: bool) needs { All } {
+    let .Some(now) = std.hot.try_with_box_mut<Home, Settings>(a.home, { mut h => h.view.s.clone() }) else { return }
+    let was = a.settings.clone()
+    // What the editor remembers is its own affair.
+    a.settings = Settings { ink: was.ink, stroke: was.stroke, text_size: was.text_size, filled: was.filled, last: was.last, asked_on: was.asked_on.clone(), told: was.told.clone(), asked_news: was.asked_news, ..now }
+    // Switched on in the settings: that is an answer, and the first look comes at once.
+    if a.settings.news && !was.news {
+        a.settings.asked_news = true
+        a.news_at = std.perf.now_ns() + 500_000_000
+    }
+    a.save_at = std.perf.now_ns() + (if soon { SAVE_AFTER } else { 1 })
+    if a.settings.colours != was.colours || a.settings.theme != was.theme {
+        a.look = look_of(a.settings)
+        a.stale = true
+        a.dress_windows()
+    }
+    if !a.settings.same_keys(was) { a.hotkeys() }
+    // Switched on: this is what it is like.
+    if a.settings.sound && !was.sound { a.click() }
+    if a.settings.start_with_windows != was.start_with_windows {
+        if !set_startup(a.settings.start_with_windows, a.trial) { a.actions.push(.Say { m: Message.plain("Autostart failed", "Windows didn't accept the entry.") }) }
+    }
+}
+
+/// What the main window wants done, and whether it was closed.
+priv fn App.homed(mut a: App) -> bool needs { All } {
+    if a.home == 0 { return false }
+    let r = std.hot.try_with_box_mut<Home, (Vec<Errand>, bool, u64)>(a.home, { mut h => (std.mem.replace(mut h.errands, []), h.closed, h.pane.window) }) ?? ([], false, 0)
+    let window = r.2
+    let closed = r.1
+    let some = closed || r.0.len() > 0
+    for x in move r.0 {
+        match move x {
+            .Capture => {
+                a.leave_home()
+                a.actions.push(.Capture)
+            }
+            .Film => {
+                a.leave_home()
+                a.actions.push(.Film)
+            }
+            .Region { at } => {
+                a.leave_home()
+                a.actions.push(.CaptureArea { at })
+            }
+            .Display { at } => {
+                a.leave_home()
+                a.actions.push(.DisplayAt { at })
+            }
+            .Paste => a.actions.push(.Paste)
+            .AskFile => a.actions.push(.AskFile { owner: window })
+            .OpenFile { path } => a.actions.push(.Open { path })
+            .Copy { id } => { for q in a.recent { if q.id == id { a.actions.push(.Copy { shot: q.shot.hold(), at: .None }) } } }
+            .Edit { id } => { for q in a.recent { if q.id == id { a.actions.push(.Edit { shot: q.shot.hold() }) } } }
+            .Pin { id } => { for q in a.recent { if q.id == id { a.actions.push(.Pin { shot: q.shot.hold(), at: q.at }) } } }
+            .Changed { soon } => a.take_settings(soon)
+            .Record { on } => a.record(on)
+            .SnipOff { on } => {
+                let ok = set_snip_off(on, a.trial)
+                let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h =>
+                    h.view.snip_off = if ok { on } else { !on }
+                    h.pane.dirty = true
+                })
+                if !ok { a.actions.push(.Say { m: Message.plain("Couldn't change the shortcut", "Windows didn't accept the change.") }) }
+            }
+            // What the new size looks like, with the last capture on it if there is one.
+            .ShowCard { size } => {
+                let m = Message.plain(match size { .Small => "Small", .Medium => "Medium", .Large => "Large" }, "The new size.")
+                if a.recent.len() > 0 { m.shot = a.recent[0].shot.hold() }
+                a.actions.push(.Say { m: move m })
+            }
+            .Welcomed => a.actions.push(.Say { m: Message.welcome() })
+            .File => {
+                a.save()
+                a.reveal(settings_path())
+            }
+            .Quit => a.actions.push(.Quit)
+        }
+    }
+    if closed { a.leave_home() }
+    some
+}
+
+// ---------------------------------------------------------------------------
+// Captures
+// ---------------------------------------------------------------------------
+
+/// `then`: what is done with what is selected, without asking; None copies it or asks.
+pub fn App.capture(mut a: App, want: Option<Area>, then: Option<Finish>) needs { All } {
+    if a.overlay.live { return }
+    a.overlay.tidy(mut a.freezer)
+    if a.scrolls.len() > 0 {
+        let _ = a.end_scroll(true, "done by shortcut")
+        return
+    }
+    let t0 = std.perf.now_ns()
+    a.busy()
+    a.rest_at = t0 + REST_AFTER
+    if a.stale { a.dress() }
+    a.scaled()
+    a.out_of_the_way()
+    if !a.overlay.begin(mut a.freezer, a.settings) {
+        a.actions.push(.Say { m: Message.plain("Capture failed", "The screen could not be read.") })
+        return
+    }
+    a.note("capture up after ${ms(t0, a.overlay.stage.opened)}, frozen after ${ms(t0, a.overlay.frozen)}, foreground ${Win.foreground() == a.overlay.pane.window}")
+    a.note("${a.overlay.stage.windows.len()} windows found in ${ms(0, a.overlay.listing)}")
+    if a.pressed != 0 { a.note("key to frozen ${ms(a.pressed, a.overlay.frozen)}, to up ${ms(a.pressed, a.overlay.stage.opened)}, heard after ${ms(a.pressed, t0)}") }
+    a.pressed = 0
+    a.toast.hide()
+    if then is .Some(t) {
+        a.overlay.stage.sel.instant = true
+        a.overlay.stage.sel.then = t
+    }
+    a.overlay.last = a.last_area()
+    if want is .Some(w) {
+        if w.overlap(a.freezer.bounds) is .Some(r) {
+            a.overlay.stage.sel.select(r)
+            a.overlay.stage.sync_text()
+            if a.settings.capture_mode == .Instant { a.overlay.stage.sel.finish = .Some(.Copy) }
+        }
+    }
+}
+
+/// The keys that come before a shortcut are held (the helper saw them), so the shortcut itself
+/// will probably follow in a tenth of a second or so. The program wakes up, goes to the front of
+/// the queue for the processor, and runs through a capture for nobody: the real one then finds
+/// everything in place. If none comes, the rest that follows a capture tidies up.
+priv fn App.expect(mut a: App) needs { All } {
+    if a.overlay.live || a.scrolls.len() > 0 || a.films.len() > 0 { return }
+    a.busy()
+    // Still warm from a capture, or from the last time this was said. A display with a game on it
+    // is held back again two seconds after a capture, though: that wait is got over with now.
+    if a.rest_at != 0 && !a.freezer.holding() { return }
+    let t0 = std.perf.now_ns()
+    a.overlay.expect(mut a.freezer)
+    a.emptied = 0
+    a.rest_at = t0 + REST_AFTER
+    a.note("ready for a capture after ${ms(t0, std.perf.now_ns())}")
+}
+
+/// Listens for the keys before a shortcut, or stops.
+priv fn App.watch(mut a: App, on: bool) needs { All } {
+    if on == a.watching { return }
+    if on {
+        a.watching = Proc.keys_watch(a.host.hwnd, WM_KEYS_NEAR) != 0
+    } else {
+        Proc.keys_leave()
+        a.watching = false
+    }
+    a.note(if a.watching { "a picture is held: listening for the keys before a shortcut" } else { "no longer listening for the keys before a shortcut" })
+}
+
+/// Ctrl, Alt, Shift or the Windows key went down while a game's picture is held back. If these
+/// are all the keys before the last one of a shortcut, the capture is got ready as for the keys
+/// the helper announces: the held picture is given back and the display's next one taken, which
+/// is the wait a capture would have had. If the last key doesn't come, the picture is held again
+/// two seconds later.
+priv fn App.near(mut a: App, held: u64) needs { All } {
+    a.note("keys before a shortcut may be down ($held)")
+    if !a.settings.begins(Hotkey { ctrl: held & 1 != 0, alt: held & 2 != 0, shift: held & 4 != 0, win: held & 8 != 0 }) { return }
+    // A display that is not held just now stays like that for the moment.
+    a.freezer.nigh = std.perf.now_ns() + NIGH_FOR
+    if a.freezer.holding() { a.expect() }
+}
+
+/// Somebody is at the keyboard again after a long quiet. What a capture runs through is fetched
+/// back into the RAM, a few megabytes for two milliseconds of work, so that a shortcut that
+/// follows finds the program as quick as ever; the displays are not touched. It stays like that
+/// until the next long quiet.
+priv fn App.stir(mut a: App) needs { All } {
+    // Not while it is at work or still warm from a capture.
+    if a.overlay.live || a.scrolls.len() > 0 || a.films.len() > 0 || a.rest_at != 0 { return }
+    let t0 = std.perf.now_ns()
+    a.overlay.stir(mut a.freezer)
+    a.quiet_at = t0 + a.quiet_after
+    a.note("stirred in ${ms(t0, std.perf.now_ns())}")
+}
+
+/// The area of the last capture, as far as it is on a display; None before there was one.
+priv fn App.last_area(a: App) -> Option<Area> {
+    if a.settings.last.w <= 0 { return .None }
+    let .Some(r) = a.settings.last.overlap(a.freezer.bounds) else { return .None }
+    for s in a.freezer.screens { if s.rect.overlap(r) is .Some(_) { return .Some(r) } }
+    .None
+}
+
+/// Copies that area as it is now, or asks for one when there is none.
+priv fn App.capture_again(mut a: App) needs { All } {
+    match a.last_area() { .Some(r) => a.copy_display(.Some(r)), .None => a.capture(.None, .None) }
+}
+
+/// The card must not be in the picture where Windows can't leave it out by itself.
+priv fn App.out_of_the_way(mut a: App) needs { All } {
+    if !a.toast.up || a.toast.unseen { return }
+    a.toast.hide()
+    let _ = Win.dwm_flush()
+    let _ = Win.dwm_flush()
+}
+
+/// Copies an area without showing anything: this one, or the display with the pointer.
+priv fn App.copy_display(mut a: App, want: Option<Area>) needs { All } {
+    if a.overlay.live || a.scrolls.len() > 0 { return }
+    a.overlay.tidy(mut a.freezer)
+    a.busy()
+    let t0 = std.perf.now_ns()
+    a.rest_at = t0 + REST_AFTER
+    let d: Area = match want { .Some(w) => w, .None => display_at(.None).whole }
+    a.out_of_the_way()
+    a.overlay.clear()
+    if !a.freezer.grab() {
+        a.freezer.thaw()
+        a.actions.push(.Say { m: Message.plain("Capture failed", "The screen could not be read.") })
+        return
+    }
+    a.freezer.follow()
+    a.overlay.since = t0
+    a.overlay.settle(mut a.freezer, HASTY)
+    let p = a.freezer.cut(d)
+    a.freezer.thaw()
+    a.note("display read after ${ms(t0, std.perf.now_ns())}")
+    a.click()
+    let s = Shot.new(move p)
+    a.remember(s, .Some(d))
+    a.actions.push(.Copy { shot: s, at: .Some(d) })
+}
+
+/// Plays the sound of a capture, and is back before it is over. The bytes stay with the program: Windows reads them
+/// while it plays.
+pub fn App.click(mut a: App) needs { All } {
+    if !a.settings.sound { return }
+    let t0 = std.perf.now_ns()
+    // Nobody wants to hear the tests.
+    if a.sound.len() == 0 { a.sound = shutter(a.trial) }
+    let ok = Win.play(a.sound, 0, 7) != 0
+    a.note("sound ${ok} after ${ms(t0, std.perf.now_ns())}")
+}
+
+/// Closes the capture tools if the user is done with them, and does what they asked for.
+priv fn App.finish(mut a: App) -> bool needs { All } {
+    if a.overlay.colour is .Some(c) {
+        a.overlay.colour = .None
+        if !a.host.copy_text(hex(c)) { a.actions.push(.Say { m: Message.plain("Clipboard unavailable", "The clipboard is not available.") }) }
+    }
+    if !a.overlay.live { return false }
+    let .Some(what) = a.overlay.stage.sel.finish else { return false }
+    let t0 = std.perf.now_ns()
+    a.note("finishing, cancelled ${what == .Cancel}")
+    let sel: Option<Area> = if what == .Cancel { .None } else { a.overlay.stage.sel.sel }
+    // The picture goes on its way first; the window is made ready again right after (`App.run`).
+    // Where no picture is handed on at once, there is nothing to wait for.
+    let pic = a.overlay.close(mut a.freezer, sel)
+    a.note("capture closed after ${ms(t0, std.perf.now_ns())}")
+    if a.moved || pic is .None || what == .Record || what == .Scroll { a.overlay.tidy(mut a.freezer) }
+    if a.moved { a.displays() }
+    a.rest_at = t0 + REST_AFTER
+    let .Some(p) = pic else { return true }
+    if sel is .Some(r) {
+        if r != a.settings.last {
+            a.settings.last = r
+            a.save_at = std.perf.now_ns() + SAVE_AFTER
+        }
+    }
+    if what == .Record {
+        if sel is .Some(r) { a.begin_film(r) }
+        return true
+    }
+    if what == .Scroll {
+        if sel is .Some(r) { a.begin_scroll(r) }
+        return true
+    }
+    let s = Shot.new(move p)
+    a.note("cut out after ${ms(t0, std.perf.now_ns())}")
+    a.click()
+    let look: Option<Sought> = match what { .Text => .Some(.Text), .Code => .Some(.Codes), .Either => .Some(.Either), _ => .None }
+    if look is .Some(l) {
+        // Only what it says is wanted, not the picture.
+        a.jobs.push(.Look { shot: s, what: l, at: sel })
+        return true
+    }
+    a.remember(s, sel)
+    a.actions.push(match what { .Edit => .Edit { shot: s }, .Pin => .Pin { shot: s, at: sel }, _ => .Copy { shot: s, at: sel } })
+    true
+}
+
+/// Puts a capture at the head of the list; its small copy and its PNG are made meanwhile.
+pub fn App.remember(mut a: App, s: Shot, at: Option<Area>) needs { All } {
+    let z = s.size()
+    let list: Vec<Recent> = [Recent { id: a.next_id, shot: s.hold(), at, made: std.perf.now_ns(), w: z.0, h: z.1 }]
+    a.next_id += 1
+    for r in a.recent { list.push(r) }
+    a.recent = list
+    a.jobs.push(.Pack { shot: s.hold() })
+    let _ = a.compact()
+    a.list_home()
+}
+
+/// Lets go of pixels where the PNG is there, and keeps the list within its limits. Gives the
+/// time at which there is more to let go of.
+priv fn App.compact(mut a: App) -> u64 needs { Proc } {
+    let now = std.perf.now_ns()
+    let kept: Vec<Recent> = []
+    let bytes: u64 = 0
+    let next: u64 = 0
+    for i in 0..a.recent.len() {
+        let r = a.recent[i]
+        let old = i > 0 || now >= r.made + RAW_FOR
+        let z = r.shot.with({ mut k =>
+            if old && k.png.len() > 0 && k.reading == 0 { k.pic = Pic {} }
+            (k.pic.px.len() + k.png.len(), k.pic.px.len() > 0)
+        }) ?? (0u64, false)
+        bytes += z.0
+        if i > 0 && (i >= RECENT_MAX || bytes > RECENT_BYTES) {
+            r.shot.drop()
+            continue
+        }
+        // Pixels left: the PNG is on its way (and says when it is there), or it is too early.
+        if z.1 && !old { next = sooner(next, r.made + RAW_FOR) }
+        kept.push(r)
+    }
+    a.recent = kept
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Doing what was asked for
+// ---------------------------------------------------------------------------
+
+/// True when there was something to do.
+priv fn App.act(mut a: App, jobs: std.sync.Sink<Job>, talks: std.sync.Sink<Job>) -> bool needs { All } {
+    if a.actions.len() == 0 { return false }
+    let list = std.mem.replace(mut a.actions, [])
+    for x in move list {
+        match move x {
+            .Capture => a.capture(.None, .None)
+            .Read => a.capture(.None, .Some(.Either))
+            .CaptureArea { at } => a.capture(.Some(at), .None)
+            .Film => a.film_key()
+            .Display => a.copy_display(.None)
+            .Again => a.capture_again()
+            .DisplayAt { at } => a.copy_display(.Some(at))
+            .Copy { shot, at } => {
+                let s = shot
+                let t0 = std.perf.now_ns()
+                // The PNG has to be on its way before another program can ask for it.
+                a.jobs.push(.Pack { shot: s.hold() })
+                a.hand_out(jobs, talks)
+                if a.host.copy_pic(s) {
+                    a.note("copied after ${ms(t0, std.perf.now_ns())}, ${ms(a.overlay.closed, std.perf.now_ns())} after its window went")
+                    if a.settings.toast { a.toast.say(Message.copied(s, at), a.settings) } else { s.drop() }
+                } else {
+                    s.drop()
+                    a.toast.say(Message.plain("Clipboard unavailable", "The clipboard is not available."), a.settings)
+                }
+            }
+            .Say { m } => {
+                a.note("says ${m.title}")
+                a.toast.say(move m, a.settings)
+            }
+            .Open { path } => a.jobs.push(.Read { path, into: 0 })
+            .AskFile { owner } => a.jobs.push(.Ask { owner, into: 0 })
+            .Paste => {
+                match a.host.paste() {
+                    .Some(p) => a.actions.push(.Edit { shot: Shot.new(move p) })
+                    .None => a.toast.say(Message.plain("Nothing to paste", "The clipboard has no image."), a.settings)
+                }
+            }
+            .Quit => a.over = true
+            .Edit { shot } => {
+                let s = shot
+                let t0 = std.perf.now_ns()
+                a.busy()
+                let pic = s.pic()
+                s.drop()
+                let made: Option<Editor> = if a.editors.len() < EDITORS_MAX { Editor.open(a.next_editor, move pic, a.look, a.settings, a.trial) } else { Option<Editor>.None }
+                match move made {
+                    .Some(e) => {
+                        a.note("editor open after ${ms(t0, std.perf.now_ns())}, ${e.w} x ${e.h}")
+                        a.next_editor += 1
+                        a.editors.push(std.hot.box_new<Editor>(move e))
+                    }
+                    .None => a.toast.say(Message.plain("Too many editors", "Close one to make room for another."), a.settings)
+                }
+            }
+            .Pin { shot, at } => {
+                let s = shot
+                a.busy()
+                // The library has room for 16 windows in all.
+                let made: Option<Pin> = if a.pins.len() < PINS_MAX { Pin.open(s, at, a.look, a.trial) } else { Option<Pin>.None }
+                match move made {
+                    .Some(p) => {
+                        a.note("pinned at ${p.at.x}, ${p.at.y}, ${p.at.w} x ${p.at.h}")
+                        a.pins.push(p)
+                    }
+                    .None => {
+                        s.drop()
+                        a.toast.say(Message.plain("Too many pins", "Close one to make room for another."), a.settings)
+                    }
+                }
+            }
+            .Home => a.show_home(false)
+            .Settings => a.show_home(true)
+        }
+    }
+    true
+}
+
+/// What the background work came to.
+priv fn App.done(mut a: App, move d: Done) needs { All } {
+    match move d {
+        .Packed => {
+            let _ = a.compact()
+            a.list_home()
+        }
+        .Wall { wall } => {
+            a.note("desktop picture of ${wall.at.w} x ${wall.at.h}: ${wall.pic.w} x ${wall.pic.h}")
+            let w = move wall
+            if a.home != 0 { let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h => h.hang(std.mem.replace(mut w, Wall {})) }) }
+        }
+        .Saved { path, of, version } => {
+            for raw in a.editors { let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => if e.id == of { e.saved(version) } }) }
+            a.actions.push(.Say { m: Message.saved_as(path) })
+        }
+        .Place { shot, path, of, version } => {
+            a.asking -= 1
+            a.jobs.push(.Write { shot, path, of, version })
+        }
+        .Picked { path, into } => {
+            a.asking -= 1
+            a.jobs.push(.Read { path, into })
+        }
+        .NoAnswer => a.asking -= 1
+        .Asker { thread } => {
+            a.asker = thread
+            a.nudge()
+        }
+        .Opened { shot, into } => {
+            if into == 0 { return a.actions.push(.Edit { shot }) }
+            let s = shot
+            let p = s.pic()
+            s.drop()
+            for raw in a.editors { let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => if e.id == into { e.insert(std.mem.replace(mut p, Pic {})) } }) }
+        }
+        .Seen { found, at } => {
+            a.note("read ${found.text.len()} bytes")
+            if found.text.len() > 0 && !a.host.copy_text(found.text) {
+                a.actions.push(.Say { m: Message.plain("Clipboard unavailable", "The clipboard is not available.") })
+            } else if a.settings.toast || found.text.len() == 0 {
+                a.actions.push(.Say { m: Message.read(found, at) })
+            }
+        }
+        .Hunted { leaks, why, of, base } => {
+            a.note("private: ${leaks.len()} parts, ${said_of(leaks)}$why")
+            for raw in a.editors { let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => if e.id == of { e.hunted(leaks, why, base) } }) }
+        }
+        .Failed { title, why } => a.actions.push(.Say { m: Message.plain(title, why) })
+        .Nothing => {}
+    }
+}
+
+/// What the editors want done, and those that were closed.
+priv fn App.edited(mut a: App) -> bool needs { All } {
+    let some = false
+    let kept: Vec<u64> = []
+    for raw in a.editors {
+        let r = std.hot.try_with_box_mut<Editor, (Vec<Want>, bool, u64, u64)>(raw, { mut e => (std.mem.replace(mut e.wants, []), e.closed, e.id, e.pane.window) }) ?? ([], false, 0, 0)
+        let window = r.3
+        let id = r.2
+        let closed = r.1
+        for x in move r.0 {
+            some = true
+            match move x {
+                .Copy { shot } => a.actions.push(.Copy { shot, at: .None })
+                .Pin { shot } => a.actions.push(.Pin { shot, at: .None })
+                .Save { shot, version } => {
+                    let t = LocalTime {}
+                    Win.local_time(mut t)
+                    let name = file_name(t)
+                    if a.trial { if std.sys.Env.var_non_empty("BLOODWIDOW_ANSWER") is .Some(answer) { name = "=$answer" } }
+                    a.jobs.push(.Save { shot, owner: window, of: id, version, name })
+                }
+                .Remember => {
+                    if std.hot.try_with_box_mut<Editor, (Rgb, f32, f32, bool)>(raw, { mut e => (e.board.ink, e.board.stroke, e.board.text_size, e.board.filled) }) is .Some(o) {
+                        a.settings.ink = o.0
+                        a.settings.stroke = o.1
+                        a.settings.text_size = o.2
+                        a.settings.filled = o.3
+                        a.save_at = std.perf.now_ns() + SAVE_AFTER
+                    }
+                }
+                .AskPicture => a.jobs.push(.Ask { owner: window, into: id })
+                .Look { shot } => a.jobs.push(.Look { shot, what: .Either, at: .None })
+                .Hunt { shot, base } => a.jobs.push(.Hunt { shot, of: id, base })
+                .PasteMark => {
+                    if a.host.paste() is .Some(p) {
+                        let q = move p
+                        let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => e.insert(std.mem.replace(mut q, Pic {})) })
+                    } else {
+                        let text = a.host.paste_text()
+                        let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => e.insert_text(text) })
+                    }
+                }
+                .CopyText { text } => { let _ = a.host.copy_text(text) }
+                .PasteText => {
+                    let text = a.host.paste_text()
+                    if text.len() > 0 { let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => e.pasted(text) }) }
+                }
+            }
+        }
+        if closed {
+            some = true
+            let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => e.close() })
+            let _ = std.hot.try_box_drop<Editor>(raw)
+            a.rest_at = std.perf.now_ns() + REST_AFTER
+            a.note("editor closed")
+        } else {
+            kept.push(raw)
+        }
+    }
+    a.editors = kept
+    some
+}
+
+/// What was clicked on the card.
+priv fn App.card(mut a: App) -> bool needs { All } {
+    let .Some(c) = a.toast.card.clicked else { return false }
+    a.toast.card.clicked = .None
+    if c != .Close {
+        if a.toast.says.settings {
+            a.actions.push(.Settings)
+        } else if a.toast.says.update != 0 {
+            if c == .Button { a.update(a.toast.says.update) }
+        } else if a.toast.says.ask {
+            if c == .Button { a.news_on() }
+        } else if !a.toast.says.shot.is_none() {
+            a.actions.push(.Edit { shot: a.toast.says.shot.hold() })
+        } else if a.toast.says.saved.len() > 0 {
+            a.reveal(a.toast.says.saved)
+        } else if a.toast.says.link.len() > 0 && c == .Button {
+            a.browse(a.toast.says.link)
+        }
+    }
+    a.toast.hide()
+    true
+}
+
+/// What was asked for on the pins, and those that were closed.
+priv fn App.pinned(mut a: App) -> bool needs { All } {
+    let some = false
+    let i: u64 = 0
+    while i < a.pins.len() {
+        if a.pins[i].view.asked is .Some(m) {
+            a.pins[i].view.asked = .None
+            some = true
+            match m {
+                .Copy => a.actions.push(.Copy { shot: a.pins[i].shot.hold(), at: .None })
+                .Edit => a.actions.push(.Edit { shot: a.pins[i].shot.hold() })
+                .Close => {}
+            }
+            if m != .Copy { a.pins[i].closed = true }
+        }
+        some = some || a.pins[i].closed
+        i += 1
+    }
+    if !some { return false }
+    let kept: Vec<Pin> = []
+    for p in move std.mem.replace(mut a.pins, []) {
+        if p.closed {
+            let gone = move p
+            gone.close()
+            a.rest_at = std.perf.now_ns() + REST_AFTER
+        } else {
+            kept.push(move p)
+        }
+    }
+    a.pins = kept
+    true
+}
+
+/// Opens the folder a file is in, with the file selected. A test copy opens nothing on the
+/// user's desktop.
+priv fn App.reveal(a: App, path: str) needs { Win, std.sys.Stdio } {
+    if a.trial {
+        a.note("would show $path")
+    } else {
+        let _ = Win.shell_run(0, wide("open"), wide("explorer.exe"), wide("/select,\"$path\""), 0, 1)
+    }
+}
+
+/// Opens a web address in the user's browser. Nothing but one: see `is_link`.
+priv fn App.browse(a: App, link: str) needs { Win, std.sys.Stdio } {
+    if !is_link(link) { return }
+    if a.trial { a.note("would open $link") } else { let _ = Win.shell_run(0, wide("open"), wide(link), wide(""), 0, 1) }
+}
+
+/// Gives back all memory that only a capture or a window needed, in two steps: the cards let go of
+/// a picture only when they are asked again after a moment.
+priv fn App.rest(mut a: App, now: u64) needs { All } {
+    if a.emptied <= a.overlay.closed || a.emptied == 0 {
+        let _ = Win.sleep_window(a.overlay.pane.window)
+        a.overlay.pane.slim()
+        a.toast.rest()
+        a.freezer.rest()
+        // The cards gave back what they work with, too: a capture in the next moment has it again.
+        a.overlay.stir(mut a.freezer)
+        a.emptied = now
+        a.rest_at = now + 400_000_000
+        return
+    }
+    a.freezer.shrink()
+    a.doze()
+    // What the next capture runs through is fetched again at once, so that it is as quick as any
+    // other while somebody is at work.
+    let _ = Win.trim(Win.me(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0)
+    a.overlay.rehearse(mut a.freezer)
+    a.overlay.stir(mut a.freezer)
+    a.unpool()
+    a.quiet_at = now + a.quiet_after
+    a.note("resting")
+}
+
+/// With "Faster freeze" the layers keep memory from before the buffer was there, a display's
+/// worth for each, that nothing uses any more: it goes.
+priv fn App.unpool(mut a: App) needs { All } {
+    if a.overlay.live || !a.freezer.spare() { return }
+    let done = a.freezer.repool()
+    a.overlay.stir(mut a.freezer)
+    a.freezer.settle()
+    a.freezer.shrink()
+    a.note(if done { "the layers' spare memory is given back" } else { "the layers' spare memory could not be given back" })
+}
+
+/// Gives back what the runtime and the heap keep. For when nothing is going on.
+priv fn App.doze(mut a: App) needs { Win } {
+    std.mem.trim_heap()
+    let _ = Win.doze()
+    a.dozing = true
+}
+
+/// Nothing happened for a while. With "Always ready" only what a capture runs through stays in
+/// the RAM from now on; without it nothing does, and the next capture fetches what it needs,
+/// which takes a millisecond or two unless a key before it gave the program the time.
+priv fn App.be_quiet(mut a: App) needs { All } {
+    a.quiet_at = 0
+    for r in a.recent { r.shot.fold() }
+    a.unpool()
+    a.freezer.shrink()
+    a.doze()
+    if a.settings.ready {
+        // All but what a capture runs through goes, once: that part is fetched again at once and
+        // stays, so that the next capture is as quick as any, whatever key it starts with.
+        let _ = Win.trim(Win.me(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0)
+        a.overlay.stir(mut a.freezer)
+        a.note("quiet, and ready")
+        return
+    }
+    a.quiet = true
+    a.helper.sleeps()
+    a.note("quiet")
+}
+
+/// Something is to be done: what the runtime set aside is there again. If it wasn't a capture or
+/// a window, it is given back a little later.
+pub fn App.rouse(mut a: App) needs { Win } {
+    if !a.dozing { return }
+    a.dozing = false
+    Win.rouse()
+    a.doze_at = std.perf.now_ns() + REST_AFTER
+    // Some word from Windows alone doesn't begin the wait for the quiet anew: it comes all day.
+    if a.quiet { a.quiet_at = a.doze_at }
+    a.quiet = false
+}
+
+/// Gives back what the heap keeps, and what the runtime set aside. Early on it keeps small things
+/// that stay from settling all over the room that large ones leave.
+priv fn tidy() needs { Win } {
+    std.mem.trim_heap()
+    let _ = Win.doze()
+    Win.rouse()
+}
+
+/// Whether the user is at one of this program's windows.
+priv fn App.in_front(a: App) -> bool needs { Win } {
+    if a.home == 0 && a.editors.len() == 0 && a.pins.len() == 0 { return false }
+    let pid: u32 = 0
+    Win.window_pid(Win.foreground(), mut pid) == Win.thread()
+}
+
+/// New versions. The user is asked once whether they should be looked for; only with a yes is GitHub
+/// asked, when the program has started and once a day after. A newer one is offered when nothing
+/// else is going on.
+priv fn App.news(mut a: App, now: u64) needs { All } {
+    let busy = a.overlay.live || a.toast.up
+    if !a.settings.asked_news {
+        if busy {
+            a.news_at = now + 5_000_000_000
+            return
+        }
+        a.settings.asked_news = true
+        a.save_at = now + SAVE_AFTER
+        if !a.settings.news {
+            a.news_at = 0
+            a.actions.push(.Say { m: Message.ask_news() })
+            return
+        }
+    }
+    if !a.settings.news {
+        a.news_at = 0
+        return
+    }
+    if a.newer != 0 {
+        if busy || a.updating != 0 {
+            a.news_at = now + 5_000_000_000
+            return
+        }
+        let v = a.newer
+        a.newer = 0
+        a.news_at = now + NEWS_AGAIN
+        a.actions.push(.Say { m: Message { title: "Version ${version_text(v)} is out", body: "You have $VERSION.", update: v, seconds: 30.0 } })
+        return
+    }
+    a.news_at = now + NEWS_AGAIN
+    let ok = send_for("--news", a.host.hwnd)
+    a.note("asked for the newest version: $ok")
+}
+
+/// "Check for updates" was turned on from the card that asks.
+priv fn App.news_on(mut a: App) needs { All } {
+    a.settings.news = true
+    a.settings.asked_news = true
+    let now = std.perf.now_ns()
+    a.save_at = now + 1
+    a.news_at = now + 500_000_000
+    let _ = std.hot.try_with_box_mut<Home, ()>(a.home, { mut h => h.view.s.news = true })
+    a.actions.push(.Say { m: Message.plain("Update checks are on", "Turn them off any time in the settings.") })
+}
+
+/// The user wants the newer version: a small copy fetches its installer, and the card shows how far
+/// that is.
+priv fn App.update(mut a: App, v: u64) needs { All } {
+    if a.updating != 0 { return }
+    if !send_for("--update", a.host.hwnd) {
+        a.actions.push(.Say { m: Message.plain("Update failed", "The download could not be started.") })
+        return
+    }
+    a.updating = v
+    a.note("fetching ${version_text(v)}")
+    a.actions.push(.Say { m: Message { title: "Updating Blood Widow", body: "Downloading ${version_text(v)}", bar: 0.0, seconds: 900.0 } })
+}
+
+/// What the copy that fetches the installer says: how many hundredths are there, that it is ready,
+/// or that it failed. Ready, the installer runs: it asks this program to quit and starts the new one.
+priv fn App.update_step(mut a: App, n: u64) needs { All } {
+    if a.updating == 0 { return }
+    let v = version_text(a.updating)
+    if n < UPDATE_READY {
+        a.toast.tell("Downloading $v · $n%", n.to_f32() / 100.0)
+        return
+    }
+    if n == UPDATE_READY && run_update() {
+        a.note("installing $v")
+        a.toast.say(Message { title: "Installing $v", body: "Blood Widow restarts in a moment.", bar: 1.0, seconds: 120.0 }, a.settings)
+        return
+    }
+    a.updating = 0
+    a.note("update failed: $n")
+    let why = if n == UPDATE_FAILED + 1 { "GitHub could not be reached." } else if n == UPDATE_FAILED + 2 { "There is no newer version." } else if n == UPDATE_FAILED + 5 { "The file is not the one GitHub describes, so it was not run." } else if n == UPDATE_READY { "The installer could not be started." } else { "The download did not finish." }
+    a.toast.say(Message.plain("Update failed", why), a.settings)
+}
+
+/// The first start after an update: says from what to what, and the installer that did it goes.
+priv fn App.updated(mut a: App, old: str) needs { All } {
+    forget_update()
+    let was = version_number(old)
+    if was == 0 || was == version_number(VERSION) { return }
+    a.note("updated from ${version_text(was)}")
+    a.actions.push(.Say { m: Message { title: "Updated to $VERSION", body: "You had ${version_text(was)}.", seconds: 10.0 } })
+}
+
+/// What is due by the clock. Gives the next time something is.
+priv fn App.clock(mut a: App, now: u64) -> u64 needs { All } {
+    if a.busy_until != 0 && now >= a.busy_until && !a.overlay.live {
+        a.busy_until = 0
+        let _ = Win.priority(Win.me(), 0x20)
+    }
+    if a.doze_at != 0 && now >= a.doze_at {
+        a.doze_at = 0
+        // A rest that is to come does it, too.
+        if a.rest_at == 0 && !a.overlay.live { a.doze() }
+    }
+    if a.quiet_at != 0 && now >= a.quiet_at && !a.overlay.live {
+        // Not while one of the windows is open: their pictures would only come and go.
+        if a.rest_at != 0 || a.toast.up || a.home != 0 || a.pins.len() > 0 || a.editors.len() > 0 { a.quiet_at = now + a.quiet_after } else { a.be_quiet() }
+    }
+    if a.rest_at != 0 && now >= a.rest_at && !a.overlay.live {
+        // Connecting to the displays again takes a tenth of a second: not while someone draws.
+        if a.toast.up || a.in_front() {
+            a.rest_at = now + 3_000_000_000
+        } else {
+            a.rest_at = 0
+            a.rest(now)
+        }
+    }
+    if a.settle_at != 0 && now >= a.settle_at {
+        a.settles -= 1
+        a.settle_at = if a.settles > 0 { now + SETTLE_AFTER * 3 } else { 0 }
+        a.scaled()
+    }
+    if a.save_at != 0 && now >= a.save_at { a.save() }
+    if a.stale && a.save_at == 0 && !a.overlay.live { a.dress() }
+    if a.news_at != 0 && now >= a.news_at { a.news(now) }
+    let soon = sooner(a.scroll_on(now), a.film_on(now))
+    let next = sooner(soon, sooner(sooner(sooner(sooner(a.compact(), a.save_at), a.settle_at), a.news_at), a.helper.look_after(a.host.hwnd, now)))
+    if !a.overlay.live {
+        // A shortcut of one key alone comes without warning. With "Always ready" no picture is
+        // held back then; otherwise one is, and the keys before a shortcut give it back in time.
+        a.freezer.flow = a.settings.ready && a.settings.bare()
+        a.freezer.swift = a.settings.swift
+        let kept = a.freezer.chain != 0
+        a.freezer.prime()
+        if kept != (a.freezer.chain != 0) {
+            a.note(if kept { "the kept picture buffer is let go of" } else { "a picture buffer is kept on the graphics card" })
+            // Without it the layers need their pictures again: made now, not by the next capture.
+            if kept { a.overlay.rehearse(mut a.freezer) }
+            if a.rest_at == 0 { a.rest_at = now + REST_AFTER }
+        }
+        if a.overlay.fresh {
+            a.overlay.fresh = false
+            a.freezer.settle()
+        }
+        next = sooner(next, a.freezer.mind(now))
+        a.overlay.heed(a.freezer.shy())
+        // Not stopped at once: after those keys the picture is not held for a moment.
+        if a.freezer.shy() { a.watch_until = now + WATCH_FOR }
+        a.watch(now < a.watch_until)
+        next = sooner(next, a.busy_until)
+        next = sooner(sooner(next, a.rest_at), sooner(a.doze_at, a.quiet_at))
+    }
+    next
+}
+
+/// Writes the settings to their file.
+priv fn App.save(mut a: App) needs { All } {
+    a.save_at = 0
+    if !a.settings.save() { a.actions.push(.Say { m: Message.plain("Can't save settings", "The settings file could not be written.") }) }
+}
+
+/// Has the thread that asks look whether there is something to ask.
+priv fn App.nudge(a: App) needs { Win } { if a.asker != 0 { let _ = Win.post_thread(a.asker, 0, 0, 0) } }
+
+/// Passes work on to the background: `talks` is for what waits for the user.
+priv fn App.hand_out(mut a: App, jobs: std.sync.Sink<Job>, talks: std.sync.Sink<Job>) needs { All } {
+    if a.jobs.len() == 0 { return }
+    a.rouse()
+    for j in move std.mem.replace(mut a.jobs, []) {
+        let asks = j is .Ask { .. } || j is .Save { .. }
+        if asks { a.asking += 1 }
+        if a.alone {
+            a.done(do_job(move j))
+        } else if asks {
+            let _ = talks.send(move j)
+            a.nudge()
+        } else {
+            let _ = jobs.send(move j)
+        }
+    }
+}
+
+/// Runs until the user quits. What the background did comes back as `done`.
+priv fn App.run(mut a: App, jobs: std.sync.Sink<Job>, talks: std.sync.Sink<Job>, done: std.sync.Channel<Done>) needs { All } {
+    loop {
+        a.turns += 1
+        // Hear everybody out, until nobody has anything more to say.
+        let turns: u32 = 0
+        loop {
+            // The windows first: Windows hands out all messages then, the hidden window's too.
+            if a.host.mail() || a.actions.len() > 0 { a.rouse() }
+            let more = a.overlay.hear(0)
+            // Windows changed a window by itself. What can't be put right isn't tried over and over.
+            if !a.misfit && (a.toast.shifted() || !a.overlay.fits(a.freezer)) { a.scaled() }
+            if a.toast.hear(0) { more = true }
+            for i in 0..a.pins.len() { if a.pins[i].hear(0) { more = true } }
+            if a.films.len() > 0 { for i in 0..a.films[0].remote.len() { if a.films[0].remote[i].hear(0) { more = true } } }
+            for i in 0..a.scrolls.len() { if a.scrolls[i].remote.hear(0) { more = true } }
+            for i in 0..a.editors.len() { if hear_editor(a.editors[i], 0) { more = true } }
+            if a.home != 0 { if hear_home(a.home, 0) { more = true } }
+            if more { a.rouse() }
+            if a.listen() { more = true }
+            if a.card() { more = true }
+            if a.pinned() { more = true }
+            if a.edited() { more = true }
+            if a.homed() { more = true }
+            if a.finish() { more = true }
+            loop {
+                match done.try_recv() {
+                    .Ok(d) => {
+                        a.done(move d)
+                        more = true
+                    }
+                    .Err(_) => break
+                }
+            }
+            if a.act(jobs, talks) { more = true }
+            turns += 1
+            if !more || turns > 8 { break }
+        }
+        if a.over { return }
+        a.hand_out(jobs, talks)
+        let due = sooner(a.overlay.show(mut a.freezer), a.toast.show())
+        for i in 0..a.pins.len() { due = sooner(due, a.pins[i].show()) }
+        if a.films.len() > 0 { for i in 0..a.films[0].remote.len() { due = sooner(due, a.films[0].remote[i].show()) } }
+        for i in 0..a.scrolls.len() { due = sooner(due, a.scrolls[i].remote.show()) }
+        for i in 0..a.editors.len() { due = sooner(due, std.hot.try_with_box_mut<Editor, u64>(a.editors[i], { mut e => e.show() }) ?? 0) }
+        if a.home != 0 {
+            due = sooner(due, std.hot.try_with_box_mut<Home, u64>(a.home, { mut h => h.show() }) ?? 0)
+            // A file let go over it.
+            if a.homed() { continue }
+        }
+        // A capture's window, closed in this turn: its picture is copied and said by now.
+        a.overlay.tidy(mut a.freezer)
+        let now = std.perf.now_ns()
+        due = sooner(due, a.clock(now))
+        if a.actions.len() > 0 { continue }
+        a.wait(due)
+    }
+}
+
+/// Sleeps until something happens, a display wants the next frame of something that moves, or
+/// it is `due`.
+priv fn App.wait(mut a: App, due: u64) needs { All } {
+    // Drawing can let a message through, too.
+    if a.host.mail() || a.jobs.len() > 0 { return }
+    let now = std.perf.now_ns()
+    let left: u64 = if due == 0 { 0xFFFFFFFF } else if due <= now { 0 } else { (due - now + 999_999) / 1_000_000 }
+    if a.overlay.live && a.overlay.pane.ticking && !a.overlay.pane.ticked {
+        let _ = a.overlay.hear(std.num.min<u64>(left, 100))
+    } else if a.toast.up && a.toast.pane.ticking && !a.toast.pane.ticked {
+        let _ = a.toast.hear(std.num.min<u64>(left, 100))
+    } else {
+        for i in 0..a.pins.len() {
+            if a.pins[i].pane.ticking && !a.pins[i].pane.ticked {
+                let _ = a.pins[i].hear(std.num.min<u64>(left, 100))
+                return
+            }
+        }
+        for i in 0..a.editors.len() {
+            if std.hot.try_with_box_mut<Editor, bool>(a.editors[i], { mut e => e.pane.ticking && !e.pane.ticked }) ?? false {
+                let _ = hear_editor(a.editors[i], std.num.min<u64>(left, 100))
+                return
+            }
+        }
+        if a.home != 0 {
+            if std.hot.try_with_box_mut<Home, bool>(a.home, { mut h => h.pane.ticking && !h.pane.ticked }) ?? false {
+                let _ = hear_home(a.home, std.num.min<u64>(left, 100))
+                return
+            }
+        }
+        if a.quiet && left > 200 {
+            let _ = Win.trim(Win.me(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0)
+        }
+        // The helper ending wakes it too.
+        if left > 0 { let _ = Win.wait_any(if a.helper.process != 0 { 1 } else { 0 }, [a.helper.process], left.to_u32(), 0x04FF, 4) }
+    }
+}
+
+pub fn App.close(mut a: App) needs { All } {
+    a.helper.stop()
+    a.leave_home()
+    a.helper.stop()
+    if a.save_at != 0 { a.save() }
+    for i in 0..a.recent.len() { a.recent[i].shot.drop() }
+    for i in 0..a.pins.len() { a.pins[i].close() }
+    let _ = a.end_scroll(false, "the program ends")
+    a.close_film()
+    for raw in a.editors {
+        let _ = std.hot.try_with_box_mut<Editor, ()>(raw, { mut e => e.close() })
+        let _ = std.hot.try_box_drop<Editor>(raw)
+    }
+    a.toast.close()
+    a.freezer.close()
+    a.overlay.pane.close()
+    a.host.close()
+}
+
+/// Waits for `ns`, but hears what other copies are started with meanwhile and puts it into `asked`.
+/// True when that was to quit: an installer waits for it.
+priv fn wait_heard(host: Host, ns: u64, mut asked: Vec<str>) -> bool needs { Sys } {
+    let end = std.perf.now_ns() + ns
+    let quit = false
+    while !quit {
+        let now = std.perf.now_ns()
+        if now >= end { break }
+        let _ = Win.wait_input(0, 0, ((end - now) / 1_000_000 + 1).to_u32(), 0x04FF, 4)
+        let m = Msg {}
+        while Win.next_message(mut m, 0, 0, 0, 1) != 0 { let _ = Win.dispatch(m) }
+        let heard = host.take()
+        for w in heard.1 { if w == "--quit" { quit = true } else { asked.push(w.clone()) } }
+    }
+    quit
+}
+
+/// The program from beginning to end.
+priv fn start(words: str) -> u8 needs { All, std.sys.Threads } {
+    if tell_running(words) { return 0 }
+    if words == "--quit" { return 0 }
+    let trial = std.sys.Env.var_non_empty("BLOODWIDOW_TRIAL") is .Some(_)
+    let quietly = words == "--background" || words == "-b" || words.starts_with("--updated=")
+    let host = Host.open(trial)
+    let opened = App.open(trial, mut host, 0)
+    // Right after signing in, or while a graphics driver is being updated, Windows has nothing to
+    // draw with yet. That passes.
+    let tries: u64 = 0
+    let asked: Vec<str> = []
+    while opened is .None && tries < (if quietly { 90 } else { 5 }) {
+        if wait_heard(host, 1_000_000_000, mut asked) {
+            host.close()
+            return 0
+        }
+        tries += 1
+        opened = App.open(trial, mut host, tries)
+    }
+    let .Some(a) = move opened else {
+        let why = "Blood Widow couldn't start: Windows gives it no Direct3D 11 to draw with. Updating the graphics driver usually helps."
+        host.close()
+        say(why)
+        if !quietly && !trial { let _ = Win.message(0, wide(why), wide("Blood Widow"), 0x30) }
+        return 2
+    }
+    if tries > 0 { a.note("started after $tries more tries") }
+    for w in asked { a.command(w) }
+    a.command(words)
+    // The first time it shows itself, except at sign-in.
+    if !a.settings.first_run_done && a.actions.len() == 0 && words != "--background" && words != "-b" { a.actions.push(.Home) }
+    let done = std.sync.Channel.unbounded<Done>()
+    let list = std.sync.Channel.unbounded<Job>()
+    let questions = std.sync.Channel.unbounded<Job>()
+    let jobs = list.sink()
+    let talks = questions.sink()
+    let hands = hire(Duty { jobs: move list, done: done.sink(), host: a.host.hwnd, asks: false })
+    let mouth = hire(Duty { jobs: move questions, done: done.sink(), host: a.host.hwnd, asks: true })
+    // No thread was to be had: then everything is done here, one after the other.
+    a.alone = hands is .None || mouth is .None
+    a.run(jobs, talks, done)
+    // What is on its way to a file still gets there.
+    jobs.close()
+    if move hands is .Some(t) { std.sys.Thread.join(move t) }
+    a.note("the work is done")
+    a.close()
+    a.note("everything closed, ${a.asking} questions open")
+    // Nobody answers a dialog any more. Its thread can't be told, and may be waiting for one of
+    // the windows that are gone now.
+    if a.asking > 0 { let _ = Win.end_process(Win.me(), 0) }
+    talks.close()
+    a.nudge()
+    if move mouth is .Some(t) { std.sys.Thread.join(move t) }
+    a.note("nobody left")
+    std.sync.Sink.release(move jobs)
+    std.sync.Sink.release(move talks)
+    done.release()
+    0
+}

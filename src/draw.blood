@@ -1,0 +1,330 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The pieces every window is drawn with.
+namespace bloodwidow
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect.new(x, y, w, h) }
+
+/// `r` with `d` more on every side.
+priv fn grown(r: ui.Rect, d: f32) -> ui.Rect { box(r.x - d, r.y - d, r.w + d * 2.0, r.h + d * 2.0) }
+
+priv fn right_of(r: ui.Rect) -> f32 { r.x + r.w }
+
+priv fn below(r: ui.Rect) -> f32 { r.y + r.h }
+
+priv fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+priv fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+/// A group at `r`, in the points of the stack it is drawn in.
+@inline
+priv fn put<M>(mut v: ui.View<M>, key: str, r: ui.Rect, style: ui.StyleId, body: |mut ui.View<M>| -> ()) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+        v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style }) { mut v => body(mut v) }
+    }
+}
+
+/// A group in the middle of `r`, as large as what is in it.
+@inline
+priv fn put_mid<M>(mut v: ui.View<M>, key: str, r: ui.Rect, body: |mut ui.View<M>| -> ()) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+        v.row("mid", ui.Box { w: fixed(r.w), h: fixed(r.h), align: .Center, justify: .Center }) { mut v => body(mut v) }
+    }
+}
+
+/// A plain rectangle on the open group, under everything put in it later.
+priv fn fill<M>(mut v: ui.View<M>, r: ui.Rect, c: ui.Color, radius: f32) {
+    if r.w > 0.0 && r.h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: r, fill: c, radius }) }
+}
+
+/// One line of text on the open group, centred in `r` from top to bottom.
+priv fn words<M>(mut v: ui.View<M>, r: ui.Rect, text: str, font: ui.Font, c: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText { at: r, color: c, font, trim_cap: true })
+}
+
+/// Text in a row or column.
+priv fn label<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, c: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(c), font, text_trim: .Cap })
+    v.text(key, text, style)
+}
+
+/// Text that may take several lines.
+priv fn passage<M>(mut v: ui.View<M>, key: str, text: str, font: ui.Font, c: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(c), font })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+priv fn glyph<M>(mut v: ui.View<M>, key: str, icon: Icon, size: f32, c: ui.Color, square: bool) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut cx => draw_icon(mut cx, icon, 0.0, 0.0, size, c, square) }
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// The one main action.
+    Primary
+    Normal
+    /// Words or an icon alone until the pointer is over it.
+    Quiet
+    /// The option in use.
+    Chosen
+}
+
+@derive(Copy)
+pub struct Tone { bg: ui.Color, over: ui.Color, press: ui.Color, ink: ui.Color, ink_over: ui.Color }
+
+priv fn tone(k: Look, kind: Kind) -> Tone {
+    match kind {
+        .Primary => Tone { bg: k.accent, over: k.accent_hover, press: k.accent_press, ink: k.on_accent, ink_over: k.on_accent }
+        .Normal => Tone { bg: k.surface, over: k.surface_hi, press: k.line_strong, ink: k.text, ink_over: k.text }
+        .Quiet => Tone { bg: ui.Color.clear(), over: k.surface, press: k.surface_hi, ink: k.dim, ink_over: k.text }
+        .Chosen => Tone { bg: k.inverse, over: k.inverse, press: k.inverse, ink: k.on_inverse, ink_over: k.on_inverse }
+    }
+}
+
+/// How a button looks: its size, what is on it.
+pub struct Face {
+    kind: Kind = .Normal
+    icon: Option<Icon> = .None
+    label: str = ""
+    /// What it does, for the tooltip and for screen readers, when the label doesn't say it.
+    says: str = ""
+    keys: str = ""
+    h: f32 = 34.0
+    /// 0: as wide as it needs to be.
+    w: f32 = 0.0
+    size: f32 = 13.5
+    icon_size: f32 = 16.0
+    off: bool = false
+    on_panel: bool = false
+    /// Everything above times this.
+    z: f32 = 1.0
+}
+
+/// The room on each side of what is in a button.
+priv fn side_room(f: Face) -> f32 { (if f.label.len() == 0 { 0.0 } else if f.kind == .Quiet { 10.0 } else { 14.0 }) * f.z }
+
+/// How wide a button with an icon and a label is.
+priv fn button_width<M>(mut v: ui.View<M>, f: Face) -> f32 {
+    let icon: f32 = if f.icon is .Some(_) { (f.icon_size + 8.0) * f.z } else { 0.0 }
+    std.f32.ceil(side_room(f) * 2.0 + icon + v.measure_text(f.label, strong(f.size * f.z)))
+}
+
+/// A button; a click sends `msg`.
+priv fn button<M>(mut v: ui.View<M>, key: str, k: Look, f: Face, move msg: M) {
+    let t = tone(k, f.kind)
+    // On a raised card the quiet hover has to stand out from the card, not the background.
+    let over = if f.on_panel && f.kind == .Quiet { k.surface_hi } else { t.over }
+    let press = if f.on_panel && f.kind == .Quiet { k.line_strong } else { t.press }
+    let alone = f.label.len() == 0
+    let style = v.style(ui.Style {
+        bg: .Some(t.bg), hover_bg: .Some(if f.off { t.bg } else { over }), pressed_bg: .Some(if f.off { t.bg } else { press })
+        radius: k.round(R_CTRL * f.z)
+        pad: ui.Insets.xy(side_room(f), 0.0)
+        opacity: if f.off { 0.35 } else { 1.0 }, group_opacity: f.off
+    })
+    let w = if f.w > 0.0 { fixed(f.w * f.z) } else if alone { fixed(f.h * f.z) } else { ui.Sizing.Hug }
+    v.row(key, ui.Box { w, h: fixed(f.h * f.z), gap: 8.0 * f.z, align: .Center, justify: .Center, style }) { mut v =>
+        if !f.off { v.on_click(move msg) }
+        v.describe_label(if f.says.len() > 0 { f.says } else { f.label })
+        let id = v.scope_id()
+        let over = v.hover_within(id)
+        if over && f.says.len() > 0 { tell_tip(k, id, f.says, f.keys) }
+        let c = if over && !f.off { t.ink_over } else { t.ink }
+        if f.icon is .Some(i) { glyph(mut v, "icon", i, f.icon_size * f.z, c, k.square) }
+        if !alone { label(mut v, "label", f.label, strong(f.size * f.z), c) }
+    }
+}
+
+/// A slider from `lo` to `hi` in whole steps, `w` wide and 22 high, both times `z`. `send` makes
+/// the message for a new value; its second part is true when the mouse has let go.
+priv fn slider<M: std.Clone>(mut v: ui.View<M>, key: str, k: Look, says: str, value: f32, lo: f32, hi: f32, w: f32, z: f32, send: |f32, bool| -> M) {
+    v.stack(key, ui.Box { w: fixed(w * z), h: fixed(22.0 * z) }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        let id = v.scope_id().child("knob")
+        let tenth = std.f32.max(std.f32.round((hi - lo) / 10.0), 1.0)
+        v.button_box("knob", "", .Fill, .Fill, clear, send(std.f32.min(value + 1.0, hi), true))
+        v.describe_label(says)
+        v.describe_range(value, lo, hi, true, true)
+        v.on_drag(|ev: ui.DragEvent| -> Option<M> {
+            if ev.kind is .Cancel || ev.kind is .End { return .Some(send(value, true)) }
+            // The knob stays inside the track, so its middle travels a little less than the width.
+            let t = std.f32.clamp((ev.x - ev.rect.x - 7.0 * z) / (ev.rect.w - 14.0 * z), 0.0, 1.0)
+            let to = std.f32.round(lo + t * (hi - lo))
+            if to == value { .None } else { .Some(send(to, false)) }
+        })
+        v.on_key(.Left, ui.Mods {}, send(std.f32.max(value - 1.0, lo), true))
+        v.on_key(.Right, ui.Mods {}, send(std.f32.min(value + 1.0, hi), true))
+        v.on_key(.Left, ui.Mods { shift: true }, send(std.f32.max(value - tenth, lo), true))
+        v.on_key(.Right, ui.Mods { shift: true }, send(std.f32.min(value + tenth, hi), true))
+        let over = v.is_hovered(id)
+        v.stack("look", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            let t = std.f32.clamp((value - lo) / (hi - lo), 0.0, 1.0)
+            let x = (7.0 + t * (w - 14.0)) * z
+            let r: f32 = (if over { 7.0 } else { 6.0 }) * z
+            fill(mut v, box(0.0, 9.0 * z, w * z, 4.0 * z), k.surface_hi, k.round(2.0 * z))
+            fill(mut v, box(0.0, 9.0 * z, x, 4.0 * z), k.accent, k.round(2.0 * z))
+            fill(mut v, box(x - r, 11.0 * z - r, r * 2.0, r * 2.0), k.text, r)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tooltips
+// ---------------------------------------------------------------------------
+
+/// What the pointer rests on. The button under it says so while it is drawn; the window's loop
+/// waits a moment and then has the tip drawn with the next frame.
+pub struct Tips {
+    id: ui.Id = ui.Id.none()
+    says: str = ""
+    keys: str = ""
+    /// The one before, to see that it changed.
+    last: ui.Id = ui.Id.none()
+    since: u64 = 0
+    shown: bool = false
+    /// Where the button is.
+    at: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// The control the keyboard is on, once the keyboard has been used to get there.
+    ring: Option<ui.Rect> = .None
+}
+
+priv const TIP_AFTER: u64 = 350_000_000
+
+priv fn tell_tip(k: Look, id: ui.Id, says: str, keys: str) {
+    let _ = std.hot.try_with_box_mut<Tips, ()>(k.tips, { mut t =>
+        t.id = id
+        if t.says != says { t.says = says.clone() }
+        if t.keys != keys { t.keys = keys.clone() }
+    })
+}
+
+/// Above everything else in a window, and out of the way of clicks.
+priv fn topmost<M>(mut v: ui.View<M>) -> ui.StyleId { v.style(ui.Style { overlay: true, blocks_input: false }) }
+
+/// What is drawn last in a window of `w` by `h`: a line around the control the keyboard is on,
+/// and the tip, under its button or above it where there is no room.
+priv fn draw_tip<M>(mut v: ui.View<M>, k: Look, w: f32, h: f32, z: f32) {
+    let t = std.hot.try_with_box_mut<Tips, (bool, str, str, ui.Rect, Option<ui.Rect>)>(k.tips, { mut t => (t.shown, t.says.clone(), t.keys.clone(), t.at, t.ring) }) ?? (false, "", "", box(0.0, 0.0, 0.0, 0.0), .None)
+    if t.4 is .Some(r) {
+        // Two points of room, then a line of two. A switch is round, everything else has the
+        // corners of a button.
+        let gap = 4.0 * z
+        let round = if r.h <= 24.0 * z && r.w > r.h * 1.5 { r.h / 2.0 } else { R_CTRL * z }
+        let _ = v.paint_rect(ui.PaintRect { at: box(r.x - gap, r.y - gap, r.w + gap * 2.0, r.h + gap * 2.0), fill: ui.Color.clear(), radius: k.round(round + gap), border_w: 2.0 * z, border_color: k.accent })
+    }
+    if !t.0 { return }
+    let chips: f32 = if t.2.len() > 0 { keys_width(mut v, t.2, 0.9 * z) + 10.0 * z } else { 0.0 }
+    let tw = std.f32.ceil(v.measure_text(t.1, sans(12.5 * z)) + chips + 20.0 * z)
+    let th = std.f32.round(34.0 * z)
+    let x = std.f32.clamp(t.3.x + (t.3.w - tw) / 2.0, 4.0, std.f32.max(w - tw - 4.0, 4.0))
+    let y = if below(t.3) + 8.0 * z + th > h - 4.0 { t.3.y - 8.0 * z - th } else { below(t.3) + 8.0 * z }
+    let style = v.style(ui.Style { ..panel_style(k, 9.0, z) })
+    put(mut v, "tip", box(std.f32.round(x), std.f32.round(y), tw, th), style) { mut v =>
+        words(mut v, box(10.0 * z, 0.0, tw, th), t.1, sans(12.5 * z), k.text)
+        if t.2.len() > 0 { let _ = paint_keys(mut v, k, tw - chips, th / 2.0, t.2, 0.9 * z, k.surface, k.dim) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys, tags and panels
+// ---------------------------------------------------------------------------
+
+/// The width of the chips of `combo` ("Ctrl+A") at scale `s`.
+priv fn keys_width<M>(mut v: ui.View<M>, combo: str, s: f32) -> f32 {
+    let h = std.f32.round(24.0 * s)
+    let w: f32 = -4.0 * s
+    for part in std.text.split(combo, "+") { w += std.f32.max(v.measure_text(part, strong(12.0 * s)) + 13.0 * s, h) + 4.0 * s }
+    w
+}
+
+/// Key chips on the open group from `x` on, centred on `mid`. Returns where they end.
+priv fn paint_keys<M>(mut v: ui.View<M>, k: Look, x: f32, mid: f32, combo: str, s: f32, plate: ui.Color, c: ui.Color) -> f32 {
+    let h = std.f32.round(24.0 * s)
+    let font = strong(12.0 * s)
+    let at = x
+    for part in std.text.split(combo, "+") {
+        let w = std.f32.max(v.measure_text(part, font) + 13.0 * s, h)
+        let r = box(at, std.f32.round(mid - h / 2.0), w, h)
+        fill(mut v, r, plate, k.round(6.0))
+        words(mut v, r, part, ui.Font.aligned(font.size_pt, ui.FACE_SEMIBOLD, .Center), c)
+        at += w + 4.0 * s
+    }
+    at - 4.0 * s
+}
+
+/// Key chips in a row or column.
+priv fn keys<M>(mut v: ui.View<M>, key: str, k: Look, combo: str, s: f32) {
+    let w = keys_width(mut v, combo, s)
+    let h = std.f32.round(24.0 * s)
+    v.stack(key, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+        let _ = paint_keys(mut v, k, 0.0, h / 2.0, combo, s, k.surface, k.dim)
+    }
+}
+
+/// How large a tag around `text` is.
+priv fn tag_size<M>(mut v: ui.View<M>, text: str, s: f32) -> ui.Size {
+    ui.Size { w: std.f32.ceil(v.measure_text(text, mono(12.0 * s)) + 14.0 * s), h: std.f32.round(24.0 * s) }
+}
+
+/// A short reading (a size, a position) on a small plate, with its top left corner at `x`, `y`.
+priv fn paint_tag<M>(mut v: ui.View<M>, k: Look, x: f32, y: f32, text: str, s: f32) {
+    let z = tag_size(mut v, text, s)
+    let r = box(x, y, z.w, z.h)
+    fill(mut v, r, k.raised, k.round(6.0 * s))
+    words(mut v, r, text, ui.Font.aligned(12.0 * s, FACE_MONO, .Center), k.text)
+}
+
+/// A raised card with its shadow, `z` times the usual size.
+priv fn panel_style(k: Look, radius: f32, z: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(k.raised), radius: k.round(radius * z), pad: ui.Insets.zero()
+        shadow_blur: 22.0 * z, shadow_dy: 6.0 * z, shadow_alpha: if k.p.light { 0.18 } else { 0.5 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The selection
+// ---------------------------------------------------------------------------
+
+/// The frame around what you get, on the open group: a thin line with brackets at the corners
+/// and, with `grips`, a bar in the middle of each side where it can be dragged. `px` is one
+/// pixel, `s` the scale, `line` the colour of the thin line.
+priv fn paint_frame<M>(mut v: ui.View<M>, k: Look, r: ui.Rect, s: f32, px: f32, grips: bool, line: ui.Color) {
+    let c = k.selection
+    let w = std.f32.max(px, std.f32.round(s / px) * px)
+    fill(mut v, box(r.x - w, r.y - w, r.w + w * 2.0, w), line, 0.0)
+    fill(mut v, box(r.x - w, below(r), r.w + w * 2.0, w), line, 0.0)
+    fill(mut v, box(r.x - w, r.y, w, r.h), line, 0.0)
+    fill(mut v, box(right_of(r), r.y, w, r.h), line, 0.0)
+    let t = std.f32.max(std.f32.round(3.0 * s / px) * px, 1.5)
+    let arm = std.f32.round((std.f32.clamp(std.f32.min(r.w, r.h) * 0.4, 3.0 * s, 18.0 * s) + t) / px) * px
+    paint_brackets(mut v, grown(r, t), arm, t, c)
+    if grips && r.w > 88.0 * s && r.h > 88.0 * s {
+        let a = std.f32.round(18.0 * s / px) * px
+        let x = std.f32.round((r.x + (r.w - a) / 2.0) / px) * px
+        let y = std.f32.round((r.y + (r.h - a) / 2.0) / px) * px
+        fill(mut v, box(x, r.y - t, a, t), c, 0.0)
+        fill(mut v, box(x, below(r), a, t), c, 0.0)
+        fill(mut v, box(r.x - t, y, t, a), c, 0.0)
+        fill(mut v, box(right_of(r), y, t, a), c, 0.0)
+    }
+}
+
+/// Corner brackets just inside `r`.
+priv fn paint_brackets<M>(mut v: ui.View<M>, r: ui.Rect, arm: f32, t: f32, c: ui.Color) {
+    let x = right_of(r)
+    let y = below(r)
+    fill(mut v, box(r.x, r.y, arm, t), c, 0.0)
+    fill(mut v, box(r.x, r.y + t, t, arm - t), c, 0.0)
+    fill(mut v, box(x - arm, r.y, arm, t), c, 0.0)
+    fill(mut v, box(x - t, r.y + t, t, arm - t), c, 0.0)
+    fill(mut v, box(r.x, y - t, arm, t), c, 0.0)
+    fill(mut v, box(r.x, y - arm, t, arm - t), c, 0.0)
+    fill(mut v, box(x - arm, y - t, arm, t), c, 0.0)
+    fill(mut v, box(x - t, y - arm, t, arm - t), c, 0.0)
+}

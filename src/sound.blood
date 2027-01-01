@@ -1,0 +1,66 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The sound of a capture, made here instead of read from a file. It is the one of Bloodshot,
+/// Copyright (c) 2026 eduardozf, under the MIT License (packaging/licenses/bloodshot.txt).
+namespace bloodwidow
+
+priv const RATE: u64 = 44_100
+
+/// As a WAV file: a camera's two soft clicks and a short, quiet note. `still` leaves every sample
+/// at nothing, for tests.
+pub fn shutter(still: bool) -> Vec<u8> {
+    let count = RATE * 3 / 10
+    let out: Vec<u8> = []
+    out.push_str("RIFF")
+    push_small(mut out, 36 + count * 2, 4)
+    out.push_str("WAVEfmt ")
+    // Plain samples, 16 bits each, the same for both ears.
+    for q in [(16u64, 4u64), (1, 2), (1, 2), (RATE, 4), (RATE * 2, 4), (2, 2), (16, 2)] { push_small(mut out, q.0, q.1) }
+    out.push_str("data")
+    push_small(mut out, count * 2, 4)
+    let seed: u64 = 7
+    let dull: f64 = 0.0
+    let duller: f64 = 0.0
+    for i in 0..count {
+        let t = i.to_f64() / RATE.to_f64()
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        let noise = seed.to_f64() / 1_073_741_824.0 - 1.0
+        // Without its lowest and highest parts, noise sounds like something small and light.
+        dull += (noise - dull) * 0.45
+        duller += (dull - duller) * 0.08
+        let hiss = dull - duller
+        let open = hiss * struck(t, 0.005) * 0.55 + hum(t, 210.0) * struck(t, 0.014) * 0.22
+        let u = t - 0.065
+        let shut = hiss * struck(u, 0.008) * 0.42 + hum(u, 290.0) * struck(u, 0.016) * 0.18
+        let note = (hum(u, 1318.5) + hum(u, 1975.5) * 0.45) * struck(u, 0.045) * 0.07
+        // The last bit fades to nothing, so the end doesn't click.
+        let end = std.f64.clamp((0.3 - t) / 0.03, 0.0, 1.0)
+        let v = if still { 0i32 } else { std.f64.round(std.f64.clamp((open + shut + note) * end, -1.0, 1.0) * 32_767.0).to_i32() }
+        push_small(mut out, (if v < 0 { v + 65_536 } else { v }).to_u64(), 2)
+    }
+    out
+}
+
+/// How loud something struck at 0 still is after `t` seconds. It takes 1 ms to begin.
+priv fn struck(t: f64, fade: f64) -> f64 { if t <= 0.0 { 0.0 } else { std.f64.min(t / 0.001, 1.0) * std.f64.exp(-t / fade) } }
+
+priv fn hum(t: f64, pitch: f64) -> f64 { std.f64.sin(t * pitch * 6.283185307179586) }
+
+priv fn push_small(mut out: Vec<u8>, v: u64, bytes: u64) { for k in 0..bytes { out.push((v >> (k * 8) & 255).to_u8()) } }
+
+test "the sound is a whole WAV file, and never too loud" {
+    let w = shutter(false)
+    assert w.len() == 44 + 13_230 * 2 && w[0] == 0x52 && w[4].to_u64() + (w[5].to_u64() << 8) == 36 + 26_460 && w[22] == 1
+    // Byte for byte what the same recipe gives elsewhere.
+    let sum: u64 = 0
+    for b in w { sum = (sum * 31 + b.to_u64()) % 1_000_000_007 }
+    assert sum == 497_234_884
+    let top: i32 = 0
+    for i in 0..13_230u64 {
+        let v = w[44 + i * 2].to_i32() | (w[45 + i * 2].to_i32() << 8)
+        if v > 32_767 { v = 65_536 - v }
+        top = std.num.max<i32>(top, v)
+    }
+    assert top > 9_000 && top < 16_000 && w[w.len() - 1] == 0
+    for b in 44..shutter(true).len() { assert shutter(true)[b] == 0; if b > 60 { break } }
+}

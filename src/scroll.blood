@@ -1,0 +1,265 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Scrolling capture: the wheel is turned over the chosen area, and what comes into view is put
+/// together into one long picture. It ends at the bottom or with Done; Esc calls it off. The mouse may
+/// move: while it points somewhere else, scrolling waits.
+namespace bloodwidow
+
+pub struct Scroll {
+    at: Area
+    remote: Remote
+    ring: u64 = 0
+    /// None until the first look.
+    long: Vec<Stitch> = []
+    /// The look before this one: when nothing moves any more, both are the same.
+    seen: Stripes = Stripes {}
+    next: u64 = 0
+    began: u64 = 0
+    /// When the wheel was last turned, by how many notches, and how far one goes in this window.
+    turned: u64 = 0
+    notches: i32 = 1
+    each: f32 = 120.0
+    /// How far it still has to glide from the turns before, and how often it was turned back.
+    owed: f32 = 0.0
+    backs: u32 = 0
+    /// How often it was turned without anything moving.
+    idle: u32 = 0
+    /// The pointer is somewhere else: nothing is scrolled until it is back.
+    waits: bool = false
+    /// Where the pointer was put, and where it came from.
+    spot: Spot
+    from: Spot
+    looks: u32 = 0
+    /// For tests: the page, and how far down it is.
+    page: Option<Pic> = .None
+    top: u32 = 0
+}
+
+/// Longer than this no picture gets.
+priv const SCROLL_MOST: u32 = 30000
+priv const LOOK_EVERY: u64 = 35_000_000
+/// Nothing has moved for this long after the wheel: the end, or the window is slow.
+priv const NO_MOVE: u64 = 450_000_000
+/// A page that loads more or stutters stands still for a while too.
+priv const AT_END: u32 = 3
+/// Something else moves in there all the time: then what is there now has to do.
+priv const RESTLESS: u64 = 600_000_000
+/// So often it is turned back when what comes into view doesn't fit.
+priv const BACKS: u32 = 5
+/// Among the first looks is the one that tells how far a notch goes.
+priv const FIRST_LOOKS: u32 = 20
+/// So long the mouse may still be on its way from the button.
+priv const HAND_OFF: u64 = 700_000_000
+/// Its number among the shortcuts.
+priv const ESC_ID: i32 = 900
+
+priv fn pointer_now() -> Spot needs { Win } {
+    let c = Point {}
+    let _ = Win.cursor(mut c)
+    spot(c.x, c.y)
+}
+
+/// Begins to scroll what is at `r`.
+pub fn App.begin_scroll(mut a: App, r: Area) needs { All } {
+    if a.scrolls.len() > 0 || a.overlay.live { return }
+    let page: Option<Pic> = .None
+    if a.trial {
+        if std.sys.Env.var_non_empty("BLOODWIDOW_LONG") is .Some(f) {
+            let bytes: Vec<u8> = try { std.sys.Fs.read(f)? } catch { _ => [] }
+            page = Pic.from_file(bytes)
+        }
+        // A made-up desktop has nothing to scroll, and a test never turns the real wheel over it.
+        if page is .None && a.freezer.fake { return }
+    }
+    let .Some(remote) = Remote.open(.Scroll, r, a.look, a.trial) else { return }
+    let now = std.perf.now_ns()
+    let s = Scroll { at: r, remote: move remote, spot: r.mid(), from: pointer_now(), page, began: now }
+    s.remote.say("Scrolling", "", false)
+    s.ring = Win.ring(r.x, r.y, r.w, r.h, std.num.max<i32>(std.f32.round(2.0 * s.remote.scale).to_i32(), 2), colour_ref(a.look.p.selection))
+    if s.page is .None {
+        Win.pointer_to(s.spot.x, s.spot.y)
+        let _ = Win.register_hotkey(a.host.hwnd, ESC_ID, 0x4000, 27)
+    }
+    // The capture screen has to be gone from the display first.
+    s.next = now + 90_000_000
+    a.scrolls.push(move s)
+    a.note("scrolling ${r.w} x ${r.h}")
+}
+
+/// What the area shows now.
+priv fn App.look_at(mut a: App, r: Area) -> Option<Pic> needs { All } {
+    a.busy()
+    a.rest_at = std.perf.now_ns() + REST_AFTER
+    if a.scrolls[0].page is .Some(p) { return .Some(test_view(p, a.scrolls[0].top, r)) }
+    if !a.freezer.grab() {
+        a.freezer.thaw()
+        return .None
+    }
+    a.freezer.follow()
+    a.overlay.since = std.perf.now_ns()
+    a.overlay.settle(mut a.freezer, HASTY)
+    let p = a.freezer.cut(r)
+    a.freezer.thaw()
+    .Some(p)
+}
+
+/// A page under a header that stays, for tests.
+priv fn test_view(page: Pic, top: u32, r: Area) -> Pic {
+    let p = page.part(0, top, r.w.to_u32(), r.h.to_u32())
+    p.dab(0, 0, p.w, 30, rgb(30, 60, 200))
+    p.dab(20, 8, 60, 10, WHITE)
+    p
+}
+
+/// Turns the wheel, so that at least half of what is seen now stays in sight.
+priv fn Scroll.turn(mut s: Scroll, now: u64) needs { Win } {
+    s.notches = std.num.clamp<i32>(((s.at.h.to_f32() * 0.5 - s.owed) / std.f32.max(s.each, 8.0)).to_i32(), 1, 12)
+    // The first time it isn't known yet how far one goes.
+    if s.long.len() == 0 || s.long[0].out.h == s.long[0].h { s.notches = 1 }
+    s.turned = now
+    if s.page is .Some(p) { s.top = std.num.min<u32>(s.top + (s.notches * 100).to_u32(), p.h - s.at.h.to_u32()) } else { Win.wheel(s.notches) }
+    s.owed += s.notches.to_f32() * s.each
+    s.next = now + LOOK_EVERY
+}
+
+/// It went too far to see where it is: some of the way back.
+priv fn Scroll.turn_back(mut s: Scroll, now: u64) needs { Win } {
+    let n = std.num.max<i32>(s.notches / 2, 1)
+    s.backs += 1
+    s.owed = 0.0
+    s.turned = now
+    if s.page is .Some(_) { s.top -= std.num.min<u32>(s.top, (n * 100).to_u32()) } else { Win.wheel(-n) }
+    s.next = now + LOOK_EVERY
+}
+
+/// Goes on with it when it is time. Gives when that is again, 0 when there is nothing to scroll.
+pub fn App.scroll_on(mut a: App, now: u64) -> u64 needs { All } {
+    if a.scrolls.len() == 0 { return 0 }
+    for m in std.mem.replace(mut a.scrolls[0].remote.view.asked, []) {
+        if m == .Drop { return a.end_scroll(false, "dropped") }
+        if m == .Stop { return a.end_scroll(true, "done") }
+    }
+    if a.scrolls[0].page is .None {
+        // The wheel turns what is under the pointer, so that has to be the page.
+        let p = pointer_now()
+        let away = !a.scrolls[0].at.has(p) || a.scrolls[0].remote.at.has(p)
+        if away && now < a.scrolls[0].began + HAND_OFF {
+            Win.pointer_to(a.scrolls[0].spot.x, a.scrolls[0].spot.y)
+        } else if away {
+            a.scrolls[0].waits = true
+            a.scrolls[0].tell()
+            return now + LOOK_EVERY
+        } else if a.scrolls[0].waits {
+            a.scrolls[0].waits = false
+            a.scrolls[0].tell()
+            a.scrolls[0].turned = now
+            a.scrolls[0].idle = 0
+        }
+    }
+    if now < a.scrolls[0].next { return a.scrolls[0].next }
+    let r = a.scrolls[0].at
+    let .Some(p) = a.look_at(r) else { return a.end_scroll(true, "no picture") }
+    a.scrolls[0].looks += 1
+    if a.scrolls[0].long.len() == 0 {
+        a.scrolls[0].long.push(Stitch.new(move p))
+        a.scrolls[0].turn(now)
+        return a.scrolls[0].next
+    }
+    let rows = stripes_of(p)
+    a.scrolls[0].next = now + LOOK_EVERY
+    let since = now - a.scrolls[0].turned
+    if same_rows(rows, a.scrolls[0].long[0].rows) {
+        if since < NO_MOVE { return a.scrolls[0].next }
+        a.scrolls[0].idle += 1
+        a.scrolls[0].owed = 0.0
+        a.note("same as before, ${since / 1000000} ms after ${a.scrolls[0].notches} notches")
+        if a.scrolls[0].idle >= AT_END { return a.end_scroll(true, "nothing moves any more") }
+        a.scrolls[0].turn(now)
+        return a.scrolls[0].next
+    }
+    // Windows glide to where they are going.
+    if since < RESTLESS && !same_rows(rows, a.scrolls[0].seen) {
+        a.scrolls[0].seen = rows
+        return a.scrolls[0].next
+    }
+    let again = rows.clone()
+    let calm = same_rows(rows, a.scrolls[0].seen)
+    let near = (a.scrolls[0].notches.to_f32() * a.scrolls[0].each).to_u32()
+    let .Some(by) = a.scrolls[0].long[0].add(p, move rows, near) else {
+        // Somebody turned the wheel back: then on from there.
+        if since >= RESTLESS && a.scrolls[0].long[0].is_above(again) {
+            a.scrolls[0].turn(now)
+            return a.scrolls[0].next
+        }
+        if since < RESTLESS { return a.scrolls[0].next }
+        a.note("doesn't fit, ${since / 1000000} ms after ${a.scrolls[0].notches} notches")
+        if a.scrolls[0].backs >= BACKS { return a.end_scroll(true, "it doesn't fit") }
+        a.scrolls[0].turn_back(now)
+        return a.scrolls[0].next
+    }
+    let high = a.scrolls[0].long[0].out.h
+    a.note("moved $by, ${since / 1000000} ms after ${a.scrolls[0].notches} notches, now $high")
+    if by > 0 {
+        // Looked at on its way it seems too little, and the next turn would go too far; when somebody
+        // turns the wheel as well it seems too much. So it falls slowly.
+        let each = by.to_f32() / a.scrolls[0].notches.to_f32()
+        a.scrolls[0].each = if calm && a.scrolls[0].looks <= FIRST_LOOKS { each } else { std.f32.max(each, a.scrolls[0].each * 0.8) }
+        a.scrolls[0].owed = std.f32.max(a.scrolls[0].owed - by.to_f32(), 0.0) * (if calm { 0.5 } else { 1.0 })
+        a.scrolls[0].idle = 0
+        a.scrolls[0].backs = 0
+        a.scrolls[0].tell()
+    } else {
+        // Something plays in there, but the page is where it was.
+        if since < NO_MOVE { return a.scrolls[0].next }
+        a.scrolls[0].idle += 1
+        a.scrolls[0].owed = 0.0
+        if a.scrolls[0].idle >= AT_END { return a.end_scroll(true, "nothing moves any more") }
+    }
+    if high >= SCROLL_MOST { return a.end_scroll(true, "long enough") }
+    a.scrolls[0].turn(now)
+    a.scrolls[0].next
+}
+
+/// The bar says how it is going.
+priv fn Scroll.tell(mut s: Scroll) {
+    let count = if s.long.len() > 0 { "${grouped(s.long[0].out.h)} px" } else { "" }
+    s.remote.say(if s.waits { "Paused" } else { "Scrolling" }, count, s.waits)
+}
+
+/// Puts everything back as it was; `keep` copies what there is.
+pub fn App.end_scroll(mut a: App, keep: bool, why: str) -> u64 needs { All } {
+    if a.scrolls.len() == 0 { return 0 }
+    let real = a.scrolls[0].page is .None
+    let r = a.scrolls[0].at
+    if real {
+        let _ = Win.unregister_hotkey(a.host.hwnd, ESC_ID)
+        let p = pointer_now()
+        let q = a.scrolls[0].spot
+        if p == q { Win.pointer_to(a.scrolls[0].from.x, a.scrolls[0].from.y) }
+    }
+    if a.scrolls[0].ring != 0 { let _ = Win.destroy_window(a.scrolls[0].ring) }
+    a.scrolls[0].remote.close()
+    let pic: Option<Pic> = if keep && a.scrolls[0].long.len() > 0 { .Some(a.scrolls[0].long[0].finish()) } else { .None }
+    a.note("scrolled, ${why}: ${a.scrolls[0].looks} looks in ${ms(a.scrolls[0].began, std.perf.now_ns())}")
+    a.scrolls = []
+    a.rouse()
+    let .Some(p) = pic else { return 0 }
+    a.note("long picture ${p.w} x ${p.h}")
+    a.click()
+    let s = Shot.new(move p)
+    a.remember(s, .Some(r))
+    a.actions.push(.Copy { shot: s, at: .Some(r) })
+    0
+}
+
+/// "12,480"
+priv fn grouped(n: u32) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    "${grouped(n / 1000)},${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+
+test "numbers are easy to read" { assert grouped(7) == "7" && grouped(1005) == "1,005" && grouped(12480) == "12,480" && grouped(1000000) == "1,000,000" }
+
+/// A colour as Windows writes it.
+priv fn colour_ref(c: Rgb) -> u32 { c.r.to_u32() | c.g.to_u32() << 8 | c.b.to_u32() << 16 }

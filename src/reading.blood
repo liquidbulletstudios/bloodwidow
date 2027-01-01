@@ -1,0 +1,263 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Text and codes out of a picture. Text is read by the reader that is part of Windows, codes by
+/// Blood Widow itself; neither sends anything anywhere.
+namespace bloodwidow
+
+/// What to look for.
+@derive(Copy, Eq)
+pub enum Sought { Text, Codes, Either }
+
+/// What was found. `link` is a web address, if that is all there is.
+pub struct Found { text: str = "", link: str = "", why: str = "", code: bool = false }
+
+/// One line as Windows found it.
+priv struct Row { at: Area, text: str }
+
+/// Small letters are easier to read twice as large; no larger picture than this is enlarged.
+priv const ENLARGE_BELOW: u64 = 2_500_000
+
+pub fn read_out(p: Pic, what: Sought) -> Found needs { Win } {
+    match what {
+        .Text => read_words(p)
+        .Either => {
+            let f = read_out(p, .Codes)
+            if f.text.len() > 0 { return f }
+            let t = read_words(p)
+            if t.text.len() > 0 { t } else { Found { why: "There is no text and no QR code in that area that can be read." } }
+        }
+        .Codes => {
+            let codes = find_codes(p)
+            if codes.len() == 0 { return Found { why: "There is no QR code in that area, or it is too small or blurred to read." } }
+            let out = ""
+            for c in codes {
+                if out.len() > 0 { out.push("\n") }
+                out.push(said(c))
+            }
+            Found { text: out, link: if codes.len() == 1 && is_link(out) { out.clone() } else { "" }, code: true }
+        }
+    }
+}
+
+priv fn read_words(p: Pic) -> Found needs { Win } {
+    if p.w == 0 || p.h == 0 { return Found { why: "There is nothing to read." } }
+    // A margin, as letters at the very edge get lost.
+    let n = p.w.to_u64() * p.h.to_u64()
+    let big: u32 = if n <= ENLARGE_BELOW { 2 } else { 1 }
+    let q = with_margin(if big > 1 { p.sized(p.w * big, p.h * big) } else { p.clone() }, 24)
+    let room = std.Vec.zeroed_u8(1_048_576)
+    let n = Win.ocr(q.px, q.w, q.h, 0, mut room, 1_048_576)
+    if n < 0 { return Found { why: unread(n) } }
+    let rows = rows_of_text(std.text.from_utf8_lossy(room[0..n.to_u64()]))
+    let text = put_together(rows)
+    if text.len() == 0 { Found { why: "There is no text in that area that can be read." } } else { Found { text } }
+}
+
+priv fn unread(n: i64) -> str {
+    match n {
+        -2 => "Windows can't read text in your language yet. Add it under Time & language in Windows' settings."
+        -3 => "That area is too large to read at once."
+        _ => "Windows could not read this picture."
+    }
+}
+
+/// The parts of a picture that are probably private, or why it couldn't be read. It is read in
+/// bands of a size at which small letters can still be enlarged; each goes a little into the next, so
+/// that no line is cut in both.
+pub fn hunt(p: Pic) -> (Vec<Leak>, str) needs { Win } {
+    let out: Vec<Leak> = []
+    if p.w == 0 || p.h == 0 { return (out, "") }
+    let margin: i32 = 24
+    let over: u32 = 80
+    let high = std.num.max<u32>((ENLARGE_BELOW / p.w.to_u64()).to_u32(), over * 4)
+    let room = std.Vec.zeroed_u8(1_048_576)
+    let big: u32 = 2
+    let y: u32 = 0
+    loop {
+        let part = p.part(0, y, p.w, std.num.min<u32>(high, p.h - y))
+        let n: i64 = -3
+        if big == 2 {
+            let q = with_margin(part.sized(part.w * 2, part.h * 2), margin.to_u32())
+            n = Win.ocr(q.px, q.w, q.h, 1, mut room, 1_048_576)
+            // Too wide for some versions of Windows; as it is, it may do.
+            if n == -3 { big = 1 }
+        }
+        if big == 1 {
+            let q = with_margin(part, margin.to_u32())
+            n = Win.ocr(q.px, q.w, q.h, 1, mut room, 1_048_576)
+        }
+        if n < 0 { return ([], unread(n)) }
+        for s in leaks_in(words_of(std.text.from_utf8_lossy(room[0..n.to_u64()]), margin, big.to_i32(), y.to_i32())) {
+            let .Some(at) = s.at.overlap(area(0, 0, p.w.to_i32(), p.h.to_i32())) else { continue }
+            let known = false
+            for o in out { if o.at.overlap(at) is .Some(b) { if b.w.to_i64() * b.h.to_i64() * 2 > at.w.to_i64() * at.h.to_i64() { known = true } } }
+            if !known { out.push(Leak { at, kind: s.kind }) }
+        }
+        if y + high >= p.h { return (out, "") }
+        y += high - over
+    }
+}
+
+/// Lines of words out of what Windows found in a band that begins at `top`.
+priv fn words_of(s: str, margin: i32, big: i32, top: i32) -> Vec<Vec<Word>> {
+    let out: Vec<Vec<Word>> = []
+    let row: Vec<Word> = []
+    for line in std.text.split(s, "\n") {
+        if line.len() == 0 {
+            if row.len() > 0 { out.push(std.mem.replace(mut row, [])) }
+            continue
+        }
+        for r in rows_of_text(line) { row.push(Word { at: area((r.at.x - margin) / big, (r.at.y - margin) / big + top, r.at.w / big + 1, r.at.h / big + 1), text: r.text.clone() }) }
+    }
+    if row.len() > 0 { out.push(move row) }
+    out
+}
+
+/// The picture with its own corner colour around it.
+priv fn with_margin(p: Pic, m: u32) -> Pic {
+    let out = Pic.blank(p.w + m * 2, p.h + m * 2)
+    out.dab(0, 0, out.w, out.h, p.at(0, 0))
+    for y in 0..p.h {
+        out.px.copy_from_slice(((y + m).to_u64() * out.w.to_u64() + m.to_u64()) * 4, p.px, y.to_u64() * p.w.to_u64() * 4, p.w.to_u64() * 4)
+    }
+    out
+}
+
+/// "x y w h", a tab, and the words.
+priv fn rows_of_text(s: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for line in std.text.lines(s) {
+        let tab = std.text.find(line, "\t") ?? 0
+        if tab == 0 { continue }
+        let n = std.text.split(line[0..tab].clone(), " ")
+        if n.len() != 4 { continue }
+        let v: [i32; 4] = [0i32; 4]
+        for i in 0u64..4u64 { v[i] = (std.num.parse_i64(n[i]) ?? 0).to_i32() }
+        out.push(Row { at: area(v[0], v[1], v[2], v[3]), text: line[tab + 1..line.len()].clone() })
+    }
+    out
+}
+
+/// A table comes column by column. Where the columns' lines stand side by side, each with only a few
+/// words, they go back into rows; columns of longer text stay as they are.
+priv fn rows_again(rows: Vec<Row>) -> Vec<Row> {
+    // A new column begins where a line stands higher than the one before.
+    let from: Vec<u64> = [0u64]
+    for i in 1..rows.len() { if rows[i].at.b() <= rows[i - 1].at.y { from.push(i) } }
+    let n = from.len()
+    if n < 2 || rows.len() % n != 0 { return rows.clone() }
+    let high = rows.len() / n
+    if high < 2 { return rows.clone() }
+    for c in 0..n {
+        if from[c] != c * high { return rows.clone() }
+        for i in 0..high {
+            let a = rows[c * high + i]
+            if std.text.split(a.text, " ").len() > 5 { return rows.clone() }
+            let b = rows[i].at
+            let both = std.num.min<i32>(a.at.b(), b.b()) - std.num.max<i32>(a.at.y, b.y)
+            if both * 2 <= std.num.min<i32>(a.at.h, b.h) || (c > 0 && a.at.x < rows[(c - 1) * high + i].at.r()) { return rows.clone() }
+        }
+    }
+    let out: Vec<Row> = []
+    for i in 0..high { for c in 0..n { out.push(Row { at: rows[c * high + i].at, text: rows[c * high + i].text.clone() }) } }
+    out
+}
+
+/// How wide a letter is when all lines have letters of one width, as in program text; else 0.
+priv fn letter_width(rows: [Row]) -> f32 {
+    let lo: f32 = 100000.0
+    let hi: f32 = 0.0
+    let n: u32 = 0
+    // Columns are no program text.
+    for i in 1..rows.len() { if rows[i].at.y < rows[i - 1].at.y { return 0.0 } }
+    for r in rows {
+        let l = letters(r.text)
+        if l < 10 { continue }
+        let w = r.at.w.to_f32() / l.to_f32()
+        lo = std.f32.min(lo, w)
+        hi = std.f32.max(hi, w)
+        n += 1
+    }
+    if n >= 2 && hi <= lo * 1.12 { (lo + hi) / 2.0 } else { 0.0 }
+}
+
+/// Windows breaks a line where there is a wide gap. What stands side by side and follows each other
+/// goes back into one line, and a gap of a line or more becomes an empty one.
+priv fn put_together(found: Vec<Row>) -> str {
+    let rows = rows_again(found)
+    let letter = letter_width(rows)
+    let left: i32 = 1_000_000
+    for r in rows { left = std.num.min<i32>(left, r.at.x) }
+    let out = ""
+    let last = Area {}
+    for i in 0..rows.len() {
+        let a = rows[i].at
+        let starts = true
+        if i > 0 {
+            let both = std.num.min<i32>(a.b(), last.b()) - std.num.max<i32>(a.y, last.y)
+            let beside = both * 2 > std.num.min<i32>(a.h, last.h) && a.x >= last.r()
+            starts = !beside
+            if beside {
+                out.push(if a.x - last.r() > a.h * 2 { "\t" } else { " " })
+            } else {
+                out.push(if a.y - last.b() > std.num.max<i32>(a.h, last.h) * 5 / 4 { "\n\n" } else { "\n" })
+            }
+        }
+        if starts && letter > 0.0 { for _ in 0..std.f32.round((a.x - left).to_f32() / letter).to_u32() { out.push(" ") } }
+        out.push(rows[i].text)
+        last = a
+    }
+    out
+}
+
+/// What a code says, as text.
+priv fn said(c: Code) -> str needs { Win } {
+    let out = ""
+    for p in c.pieces {
+        match p.letters {
+            .Utf8 => out.push(std.text.from_utf8_lossy(p.bytes))
+            .Latin => out.push(by_page(p.bytes, 28591))
+            .Kanji => out.push(by_page(p.bytes, 932))
+        }
+    }
+    out
+}
+
+/// Bytes of one of Windows' older sets of letters.
+priv fn by_page(b: [u8], page: u32) -> str needs { Win } {
+    if b.len() == 0 { return "" }
+    let units: Vec<u16> = std.Vec.filled(b.len() + 1, 0u16)
+    let _ = Win.letters_of(page, 0, b, b.len().to_i32(), mut units, b.len().to_i32())
+    from_wide(units)
+}
+
+/// A web address and nothing else. Only these are offered to be opened: a code can hold any
+/// address there is, also ones that start programs.
+priv fn is_link(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    if !(low.starts_with("https://") || low.starts_with("http://")) || s.len() > 2000 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 34 || b == 127 || b == 60 || b == 62 { return false }
+    }
+    true
+}
+
+test "lines that stand side by side are one" {
+    let rows = rows_of_text("10 10 80 20\tName\n300 12 60 20\tPrice\n10 40 80 20\tTea\nbroken\n10 120 40 20\tEnd\n")
+    assert rows.len() == 4 && put_together(rows) == "Name\tPrice\nTea\n\nEnd"
+    let table = rows_of_text("10 10 40 20\tItem\n10 40 80 20\tBlack tea\n300 11 40 20\tPrice\n300 41 40 20\t4.20\n")
+    assert put_together(table) == "Item\tPrice\nBlack tea\t4.20"
+    let code = rows_of_text("10 10 120 20\tif (abc) { b\n50 40 120 20\treturn a + 1\n10 70 10 20\t}\n")
+    assert put_together(code) == "if (abc) { b\n    return a + 1\n}"
+}
+
+test "words come in lines" {
+    let rows = words_of("24 24 40 20\tHello\n74 24 40 20\tyou\n\n24 64 40 20\tEnd\n\n", 24, 2, 100)
+    assert rows.len() == 2 && rows[0].len() == 2 && rows[0][1].text == "you" && rows[0][1].at == area(25, 100, 21, 11) && rows[1][0].at.y == 120
+}
+
+test "only web addresses are links" {
+    assert is_link("https://example.com/a?b=c#d") && is_link("HTTP://EXAMPLE.COM")
+    assert !is_link("file:///C:/Windows/notepad.exe") && !is_link("https://a b") && !is_link("ms-settings:") && !is_link("https://a\"b")
+}

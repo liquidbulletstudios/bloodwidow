@@ -1,0 +1,613 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The hidden window: global shortcuts, the tray icon, a second launch, the clipboard, and what
+/// Windows has to say about displays, sign-in and colours.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum Heard {
+    /// A global shortcut (`a` is its number).
+    Hotkey
+    /// The keys before a shortcut are held: it is probably about to come.
+    Soon
+    /// A key was pressed, the first since the program gave its memory back.
+    Stir
+    /// Ctrl, Alt, Shift or the Windows key went down while a game's picture is held back (`a`
+    /// says which of them are held: 1, 2, 4, 8).
+    Near
+    /// What the recorder says (`a` is what about, `at` how much).
+    Film
+    /// The tray icon was picked (`a` is 1) or its menu asked for (2).
+    Tray
+    /// Another copy was started and asked to do something.
+    Command
+    /// Displays came, went or changed.
+    Displays
+    /// The scale of a display may be another one now, or the room the taskbar leaves.
+    Scales
+    /// Light or dark, or another setting (`a` is 0x14 for the desktop picture).
+    Theme
+    /// Signed in, unlocked or awake again: the displays have to be connected afresh.
+    Awake
+    /// Explorer restarted and lost the tray icon.
+    Taskbar
+    /// Work in the background is done.
+    Done
+    /// A shortcut was recorded (`a` is its keys, 0 for none).
+    Recorded
+    /// What the newest version is (`a`, 0 when nobody could say).
+    News
+    /// How far the newer version's installer is (`a`: hundredths, ready or failed).
+    Update
+    /// Windows is signing out.
+    Quit
+}
+
+/// Everything a window of the program may need.
+bundle All = { Win, Com, Proc, std.Unsafe, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+
+@derive(Copy)
+pub struct Note {
+    kind: Heard
+    a: u64 = 0
+    /// When the key was pressed, where the helper heard it.
+    at: u64 = 0
+}
+
+/// What the window heard since it was last asked, and what it offers on the clipboard.
+///
+/// Windows may call the window at any time, also from inside a function of the library that is
+/// marked as asking for no memory; Blood ends the program if anything in there does. So the room
+/// for all of this is there from the start.
+pub struct Inbox {
+    notes: Vec<Note> = []
+    /// What other copies were asked to do, one after the other, and how much of it there is.
+    said: Vec<u8> = []
+    said_n: u64 = 0
+    /// The picture last copied, for programs that ask for it as a PNG.
+    shot: Shot = Shot {}
+    /// Windows' number for the PNG clipboard format, and for the taskbar's restart message.
+    png_format: u32 = 0
+    taskbar: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct CopyData { tag: u64 = 0, n: u32 = 0, data: u64 = 0 }
+
+/// What a window procedure may call.
+pub shareable extern service Proc {
+    @c_symbol("bloodwidow_host_proc") fn host() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    @c_symbol("bloodwidow_pointer_proc") fn pointer() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    @c_symbol("bloodwidow_live_editor") fn live_editor() -> std.ffi.CFn<ui.LiveEventCAbi>;
+    @c_symbol("bloodwidow_live_home") fn live_home() -> std.ffi.CFn<ui.LiveEventCAbi>;
+    @c_symbol("bloodwidow_key_hook") fn key_hook() -> std.ffi.CFn<fn(i32, u64, i64) -> i64>;
+    fn copy_key(mut d: KeyData, from: u64, n: u64) -> u64 = "memcpy";
+    fn next_hook(hook: u64, code: i32, wp: u64, lp: i64) -> i64 = "CallNextHookEx";
+    fn slot(i: u32) -> u64 = "TlsGetValue";
+    fn usual(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW";
+    fn earlier(proc: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "CallWindowProcW";
+    fn long(hwnd: u64, i: i32) -> u64 = "GetWindowLongPtrW";
+    fn prop(hwnd: u64, @ptr name: [u16]) -> u64 = "GetPropW";
+    fn set_cursor(c: u64) -> u64 = "SetCursor";
+    fn end_menu() -> i32 = "EndMenu";
+    fn copy_data(mut d: CopyData, from: u64, n: u64) -> u64 = "memcpy";
+    fn copy_bytes(@ptr mut d: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn copy_out(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn global_alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc";
+    fn global_lock(h: u64) -> u64 = "GlobalLock";
+    fn global_unlock(h: u64) -> i32 = "GlobalUnlock";
+    fn global_size(h: u64) -> u64 = "GlobalSize";
+    fn global_free(h: u64) -> u64 = "GlobalFree";
+    fn nap(ms: u32) = "Sleep";
+    /// Packs a picture (blue, green, red and alpha, rows from the top) as a PNG on several threads
+    /// at once (`most` of them at most, 0 for as many as suit the PC). Gives its size and, in
+    /// `handle`, what `png_take` then writes out and lets go of.
+    fn png(@ptr px: [u8], w: u32, h: u32, most: u32, mut handle: u64) -> u64 = "bloodwidow_png";
+    fn png_at(px: u64, w: u32, h: u32, most: u32, mut handle: u64) -> u64 = "bloodwidow_png";
+    fn png_take(handle: u64, @ptr mut out: [u8], room: u64) = "bloodwidow_png_take";
+    /// Where these bytes lie, and a smaller picture from the ones that lie there (`Pic.shrunk`).
+    fn where_is(@ptr px: [u8]) -> u64 = "bloodwidow_addr";
+    fn shrink_at(px: u64, pw: u32, ph: u32, @ptr mut out: [u8], w: u32, h: u32) = "bloodwidow_shrink";
+    /// See win/pointer_win.c.
+    fn pointer_look(idc: u32, size: u32, @ptr mut out: [u8], room: u32) -> u32 = "bloodwidow_pointer_look";
+    fn pointer_base() -> u32 = "bloodwidow_pointer_base";
+    fn wic_open(@ptr bytes: [u8], n: u64, mut w: u32, mut h: u32) -> u64 = "bloodwidow_wic_open";
+    fn wic_take(handle: u64, @ptr mut out: [u8], n: u64) -> u32 = "bloodwidow_wic_take";
+    fn copy_opaque(@ptr mut d: [u8], from: u64, n: u64) -> u64 = "bloodwidow_copy_opaque";
+    fn pointer_ride(@ptr mut px: [u8], stride: u32, w: u32, h: u32, hx: u32, hy: u32, fade: u32, fade_top: u32, @ptr shape: [u8], sw: u32, sh: u32, sx: u32, sy: u32, @ptr under: [u8]) -> u64 = "bloodwidow_pointer_ride";
+    fn pointer_drop(c: u64) = "bloodwidow_pointer_drop";
+    fn pointer_onto(c: u64, @ptr mut px: [u8], w: u32, h: u32, x: i32, y: i32) -> u32 = "bloodwidow_pointer_onto";
+    fn pointer_count() -> u32 = "bloodwidow_pointer_count";
+    fn twin(x: i32, y: i32, w: i32, h: i32) -> u64 = "bloodwidow_twin";
+    fn twin_drop(t: u64) = "bloodwidow_twin_drop";
+    fn on_top(hwnd: u64) -> u32 = "bloodwidow_on_top";
+    fn keys_watch(host: u64, message: u32) -> u32 = "bloodwidow_keys_watch";
+    fn keys_leave() = "bloodwidow_keys_leave";
+    fn beside_ready() = "bloodwidow_beside_ready";
+    fn beside_uncloak(window: u64) = "bloodwidow_beside_uncloak";
+    fn beside_uncloaked() -> u32 = "bloodwidow_beside_uncloaked";
+    fn chain_make(device: u64, context: u64, w: u32, h: u32) -> u64 = "bloodwidow_chain_make";
+    fn chain_content(chain: u64) -> u64 = "bloodwidow_chain_content";
+    fn chain_part(chain: u64, picture: u64, x: u32, y: u32) -> i32 = "bloodwidow_chain_part";
+    fn chain_show(chain: u64) -> i32 = "bloodwidow_chain_show";
+    fn chain_timed(chain: u64) = "bloodwidow_chain_timed";
+    fn chain_blank(chain: u64) -> i32 = "bloodwidow_chain_blank";
+    fn chain_warm(chain: u64) = "bloodwidow_chain_warm";
+    fn chain_took(chain: u64, part: u32) -> u32 = "bloodwidow_chain_took";
+    fn chain_drop(chain: u64) = "bloodwidow_chain_drop";
+    /// A window without a screen leaves clear what nothing is drawn on, from now on.
+    fn see_through(host: u64) -> u32 = "blood_win_see_through";
+    fn appearance(@ptr mut words: [u32], n: u32) -> i32 = "blood_win_system_appearance";
+    fn clip_set(format: u32, h: u64) -> u64 = "SetClipboardData";
+    fn clip_open(hwnd: u64) -> i32 = "OpenClipboard";
+    fn clip_close() -> i32 = "CloseClipboard";
+    fn clip_owner() -> u64 = "GetClipboardOwner";
+}
+
+priv const WM_TRAY: u32 = 0x8001
+priv const WM_DONE: u32 = 0x8002
+priv const WM_HELPER_HOTKEY: u32 = 0x8003
+priv const WM_RECORDED: u32 = 0x8004
+priv const WM_HELPER_SOON: u32 = 0x8009
+/// The helper saw a key after the program had told it that it was asleep.
+priv const WM_HELPER_WAKE: u32 = 0x800A
+/// What the watcher of the keys before a shortcut says.
+pub const WM_KEYS_NEAR: u32 = 0x800B
+/// Marks a message from another copy of Blood Widow.
+priv const COMMAND_TAG: u64 = 0x424C4F4F44
+
+priv const NOTES: u64 = 256
+priv const WORDS: u64 = 65536
+
+priv fn hear(inbox: u64, note: Note) {
+    let _ = std.hot.try_with_box_mut<Inbox, ()>(inbox, { mut b => if b.notes.len() < NOTES { b.notes.push(note) } })
+}
+
+@c_fn("bloodwidow_host_proc")
+pub fn host_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { Proc } {
+    let inbox = Proc.long(hwnd, -21)
+    if inbox == 0 { return Proc.usual(hwnd, msg, wp, lp) }
+    match msg {
+        0x0312 | WM_HELPER_HOTKEY => {
+            // An open tray menu would hold everything up.
+            let _ = Proc.end_menu()
+            hear(inbox, Note { kind: .Hotkey, a: wp, at: if msg == WM_HELPER_HOTKEY { lp.to_u64() } else { 0 } })
+            return 0
+        }
+        WM_TRAY => {
+            match (lp & 0xffff).to_u32() {
+                0x400 | 0x401 => hear(inbox, Note { kind: .Tray, a: 1 })
+                0x7B => hear(inbox, Note { kind: .Tray, a: 2 })
+                _ => {}
+            }
+            return 0
+        }
+        WM_DONE => {
+            hear(inbox, Note { kind: .Done })
+            return 0
+        }
+        WM_HELPER_SOON => {
+            hear(inbox, Note { kind: .Soon })
+            return 0
+        }
+        WM_HELPER_WAKE => {
+            hear(inbox, Note { kind: .Stir })
+            return 0
+        }
+        WM_KEYS_NEAR => {
+            hear(inbox, Note { kind: .Near, a: wp })
+            return 0
+        }
+        0x8007 => {
+            hear(inbox, Note { kind: .Film, a: wp, at: lp.to_u64() })
+            return 0
+        }
+        WM_NEWS => {
+            hear(inbox, Note { kind: .News, a: wp })
+            return 0
+        }
+        WM_UPDATE => {
+            hear(inbox, Note { kind: .Update, a: wp })
+            return 0
+        }
+        WM_RECORDED => {
+            hear(inbox, Note { kind: .Recorded, a: wp })
+            return 0
+        }
+        0x004A => {
+            let d = CopyData {}
+            let _ = Proc.copy_data(mut d, lp.to_u64(), 24)
+            if d.tag != COMMAND_TAG { return 0 }
+            let n = d.n.to_u64()
+            let _ = std.hot.try_with_box_mut<Inbox, ()>(inbox, { mut b =>
+                let at = b.said_n
+                if at + n <= WORDS && b.notes.len() < NOTES {
+                    if n > 0 { let _ = Proc.copy_bytes(mut b.said[at..at + n], d.data, n) }
+                    b.said_n = at + n
+                    b.notes.push(Note { kind: .Command, a: at << 32 | n })
+                }
+            })
+            return 1
+        }
+        0x007E => hear(inbox, Note { kind: .Displays })
+        0x001A => {
+            hear(inbox, Note { kind: .Theme, a: wp })
+            if wp == 0x2F || wp == 0x9F { hear(inbox, Note { kind: .Scales }) }
+        }
+        0x02E0 => hear(inbox, Note { kind: .Scales })
+        0x02B1 => { if wp == 1 || wp == 5 || wp == 8 { hear(inbox, Note { kind: .Awake }) } }
+        0x0218 => { if wp == 7 || wp == 18 { hear(inbox, Note { kind: .Awake }) } }
+        0x0016 => { if wp != 0 { hear(inbox, Note { kind: .Quit }) } }
+        0x0305 => {
+            give_png(inbox, wp.to_u32())
+            return 0
+        }
+        0x0306 => {
+            // The program ends while the clipboard still counts on it.
+            if Proc.clip_open(hwnd) != 0 {
+                if Proc.clip_owner() == hwnd { give_png(inbox, 0) }
+                let _ = Proc.clip_close()
+            }
+            return 0
+        }
+        0x0307 => {
+            // Something else is being copied, here or elsewhere: the picture isn't needed any more.
+            let s = std.hot.try_with_box_mut<Inbox, Shot>(inbox, { mut b => std.mem.replace(mut b.shot, Shot {}) }) ?? Shot {}
+            s.drop()
+            return 0
+        }
+        _ => {
+            if msg >= 0xC000 {
+                if std.hot.try_with_box_mut<Inbox, bool>(inbox, { mut b => msg == b.taskbar }) ?? false { hear(inbox, Note { kind: .Taskbar }) }
+            }
+        }
+    }
+    Proc.usual(hwnd, msg, wp, lp)
+}
+
+/// Hands the copied picture over as a PNG file. It is packed in the background from the moment
+/// it is copied; whoever wants it before that is done waits for the rest.
+priv fn give_png(inbox: u64, format: u32) needs { Proc } {
+    let r = std.hot.try_with_box_mut<Inbox, (Shot, u32)>(inbox, { mut b => (b.shot, b.png_format) }) ?? (Shot {}, 0)
+    if r.0.is_none() || (format != 0 && format != r.1) { return }
+    for _ in 0u32..3000u32 {
+        let h = r.0.with({ mut k => if k.png.len() > 0 { to_global(k.png) } else { 1 } }) ?? 0
+        if h != 1 {
+            if h != 0 { let _ = Proc.clip_set(r.1, h) }
+            return
+        }
+        Proc.nap(1)
+    }
+}
+
+/// Memory the clipboard can take over, holding `bytes`.
+priv fn to_global(bytes: [u8]) -> u64 needs { Proc } {
+    let h = Proc.global_alloc(2, bytes.len())
+    if h == 0 { return 0 }
+    let to = Proc.global_lock(h)
+    if to == 0 { return 0 }
+    let _ = Proc.copy_out(to, bytes, bytes.len())
+    let _ = Proc.global_unlock(h)
+    h
+}
+
+/// Shows the pointer that `set_pointer` chose over a window of the library, which knows only a
+/// few shapes itself.
+@c_fn("bloodwidow_pointer_proc")
+pub fn pointer_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { Win, Proc } {
+    if msg == 0x0020 && (lp & 0xffff) == 1 {
+        let c = Proc.prop(hwnd, POINTER)
+        if c != 0 {
+            let _ = Proc.set_cursor(if c == DRAWN.to_u64() { 0 } else { c })
+            return 1
+        }
+    }
+    // Files let go over the main window; it looks at them once Windows is done here.
+    if msg == 0x0233 {
+        let _ = Win.set_prop(hwnd, DROPPED, wp)
+        return 0
+    }
+    // The real mouse is never over a window of a test: it hasn't left when Windows says so.
+    if (msg == 0x02A3 || msg == 0x02A2) && wp == 0 && Proc.prop(hwnd, PRETEND) != 0 { return 0 }
+    let buttons = Proc.prop(hwnd, BUTTONS)
+    if buttons != 0 { follow_buttons(hwnd, msg, wp, buttons) }
+    let r = Proc.earlier(Proc.prop(hwnd, EARLIER), hwnd, msg, wp, lp)
+    if msg == 0x0084 && buttons != 0 && (r == 1 || r == 2) {
+        let b = button_at(hwnd, lp)
+        if b != 0 { return b }
+    }
+    r
+}
+
+/// The library's window buttons are 32 points high; ours have the height of the title bar. A
+/// window that draws them itself has this property: 1, which one the pointer is on (as Windows
+/// numbers the parts of a window) times 256, and which one is held down times 65536.
+/// "bs.dropped"
+priv const DROPPED: [u16; 11] = [98, 115, 46, 100, 114, 111, 112, 112, 101, 100, 0]
+priv const BUTTONS: [u16; 11] = [98, 115, 46, 98, 117, 116, 116, 111, 110, 115, 0]
+priv const MINIMISE: u64 = 8
+priv const MAXIMISE: u64 = 9
+priv const CLOSE: u64 = 20
+priv const BUTTON_W: f32 = 46.0
+
+/// The window button at a place on the desktop, 0 for none.
+priv fn button_at(hwnd: u64, lp: i64) -> i64 needs { Win } {
+    let x = (lp & 0xffff).to_i32()
+    let y = (lp >> 16 & 0xffff).to_i32()
+    let p = Point { x: if x > 32767 { x - 65536 } else { x }, y: if y > 32767 { y - 65536 } else { y } }
+    let r = Rect {}
+    if Win.to_client(hwnd, mut p) == 0 || Win.client_rect(hwnd, mut r) == 0 { return 0 }
+    let one = Win.dpi_of(hwnd).to_f32() / 96.0
+    if p.y < 0 || p.y.to_f32() >= TITLE_H * one || p.x >= r.right { return 0 }
+    match std.f32.floor((r.right - 1 - p.x).to_f32() / (BUTTON_W * one)).to_i32() {
+        0 => CLOSE.to_i64()
+        1 => MAXIMISE.to_i64()
+        2 => MINIMISE.to_i64()
+        _ => 0
+    }
+}
+
+/// Keeps up with the pointer the way the library does for its own buttons.
+priv fn follow_buttons(hwnd: u64, msg: u32, wp: u64, was: u64) needs { Win } {
+    let on = was >> 8 & 255
+    let down = was >> 16 & 255
+    let code = if wp == MINIMISE || wp == MAXIMISE || wp == CLOSE { wp } else { 0u64 }
+    match msg {
+        0x00A0 => {
+            on = code
+            if down != code { down = 0 }
+        }
+        0x00A1 | 0x00A3 => {
+            on = code
+            down = code
+        }
+        0x00A2 => {
+            // The window moves away from under the pointer without a word.
+            if down == code && code != CLOSE { on = 0 }
+            down = 0
+        }
+        0x02A2 | 0x0200 => {
+            on = 0
+            down = 0
+        }
+        _ => return
+    }
+    let now = 1 | on << 8 | down << 16
+    if now != was { let _ = Win.set_prop(hwnd, BUTTONS, now) }
+}
+
+// "bs.pointer" and "bs.earlier", as Windows wants them.
+priv const POINTER: [u16; 11] = [98, 115, 46, 112, 111, 105, 110, 116, 101, 114, 0]
+priv const EARLIER: [u16; 11] = [98, 115, 46, 101, 97, 114, 108, 105, 101, 114, 0]
+priv const PRETEND: [u16; 11] = [98, 115, 46, 112, 114, 101, 116, 101, 110, 100, 0]
+
+/// Windows' own pointer shapes.
+priv const ARROW: u32 = 32512
+priv const CROSS: u32 = 32515
+/// None at all: the window draws it.
+priv const DRAWN: u32 = 1
+priv const PLAIN: u64 = 32512
+priv const HAND: u32 = 32649
+priv const BEAM: u32 = 32513
+priv const SIZE_ALL: u32 = 32646
+priv const SIZE_NWSE: u32 = 32642
+priv const SIZE_NESW: u32 = 32643
+priv const SIZE_WE: u32 = 32644
+priv const SIZE_NS: u32 = 32645
+
+/// Lets `set_pointer` decide the pointer over `window` from now on. In a test the mouse is made
+/// up of messages.
+priv fn hook_pointer(window: u64, trial: bool) needs { Win, Proc } {
+    if trial { let _ = Win.set_prop(window, PRETEND, 1) }
+    // First the way back, then the hook that needs it.
+    let _ = Win.set_prop(window, EARLIER, Proc.long(window, -4))
+    let _ = Win.set_proc(window, -4, Proc.pointer())
+}
+
+/// The pointer over a hooked window; 0 leaves it to the library.
+priv fn set_pointer(window: u64, shape: u32) needs { Win, Proc } {
+    let c = if shape <= DRAWN { shape.to_u64() } else { Win.load_cursor(0, shape.to_u64()) }
+    let was = Proc.prop(window, POINTER)
+    if was == c { return }
+    let _ = Win.set_prop(window, POINTER, c)
+    // At once, not only when the mouse moves next.
+    let p = Point {}
+    let _ = Win.cursor(mut p)
+    if Win.window_at(p.x.to_u32().to_u64() | (p.y.to_u32().to_u64() << 32)) != window { return }
+    if c == DRAWN.to_u64() {
+        let _ = Proc.set_cursor(0)
+    } else if c != 0 {
+        let _ = Proc.set_cursor(c)
+    } else if was == DRAWN.to_u64() {
+        // The library says which one only once the mouse moves; until then there would be none.
+        let _ = Proc.set_cursor(Win.load_cursor(0, PLAIN))
+    }
+}
+
+/// A pointer made here (see ride.blood) over a hooked window. Whoever made it lets go of the one
+/// before only after this.
+priv fn set_pointer_made(window: u64, c: u64) needs { Win, Proc } {
+    let _ = Win.set_prop(window, POINTER, c)
+    let p = Point {}
+    let _ = Win.cursor(mut p)
+    if Win.window_at(p.x.to_u32().to_u64() | (p.y.to_u32().to_u64() << 32)) != window { return }
+    let _ = Proc.set_cursor(c)
+}
+
+@repr(C) @derive(Copy)
+pub struct TrayIcon {
+    size: u32 = 976, hwnd: u64 = 0, id: u32 = 1, flags: u32 = 0, message: u32 = WM_TRAY, icon: u64 = 0
+    tip: [u16; 128] = [0u16; 128], state: u32 = 0, state_mask: u32 = 0, info: [u16; 256] = [0u16; 256], version: u32 = 4
+    info_title: [u16; 64] = [0u16; 64], info_flags: u32 = 0, guid: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: 0 }, balloon: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct IconInfo { is_icon: i32 = 1, x: u32 = 0, y: u32 = 0, mask: u64 = 0, color: u64 = 0 }
+
+/// The hidden window of the running copy.
+pub struct Host {
+    hwnd: u64 = 0
+    inbox: u64 = 0
+    icon: u64 = 0
+    /// Shortcuts Windows watches for us, by number.
+    hotkeys: Vec<i32> = []
+    /// A test copy: it takes no shortcut anybody uses.
+    trial: bool = false
+    /// A test copy where the user works: the clipboard is theirs, so it is neither read nor written.
+    mute: bool = false
+}
+
+/// The hidden window's name: how a second copy finds the first. A test copy has its own.
+priv fn host_name() -> str needs { std.sys.Env } {
+    match test_home() { .Some(h) => "Blood Widow host $h", .None => "Blood Widow host" }
+}
+
+pub fn Host.open(trial: bool) -> Host needs { Sys, std.sys.Env } {
+    let h = Host { trial, mute: trial && !own_clipboard(), inbox: std.hot.box_new<Inbox>(Inbox {
+        notes: std.Vec.with_capacity<Note>(NOTES), said: std.Vec.zeroed_u8(WORDS), png_format: Win.clip_format(wide("PNG")), taskbar: Win.register_message(wide("TaskbarCreated"))
+    }) }
+    h.hwnd = Win.create_window(0x80, wide("Static"), wide(host_name()), 0x80000000, 0, 0, 0, 0, 0, 0, Win.module(0), 0)
+    let _ = Win.set_long(h.hwnd, -21, h.inbox)
+    let _ = Win.set_proc(h.hwnd, -4, Proc.host())
+    let _ = Win.watch_sessions(h.hwnd, 0)
+    h
+}
+
+pub fn Host.close(mut h: Host) needs { Sys } {
+    h.untray()
+    h.free_hotkeys()
+    let _ = Win.unwatch_sessions(h.hwnd)
+    let _ = Win.destroy_window(h.hwnd)
+    if h.icon != 0 { let _ = Win.destroy_icon(h.icon) }
+    let s = std.hot.try_with_box_mut<Inbox, Shot>(h.inbox, { mut b => std.mem.replace(mut b.shot, Shot {}) }) ?? Shot {}
+    s.drop()
+    let _ = std.hot.try_box_drop<Inbox>(h.inbox)
+    h = Host {}
+}
+
+/// Whether this program runs in a window station made for a test, with a clipboard of its own.
+priv fn own_clipboard() -> bool needs { Win } {
+    let name = std.Vec.filled<u16>(256, 0)
+    let used: u32 = 0
+    let ok = Win.object_info(Win.station(), 2, mut name, 512, mut used)
+    ok != 0 && !std.text.eq_ignore_ascii_case(from_wide(name), "WinSta0")
+}
+
+/// What was heard since the last call, and the words of the commands among it.
+pub fn Host.take(h: Host) -> (Vec<Note>, Vec<str>) {
+    std.hot.try_with_box_mut<Inbox, (Vec<Note>, Vec<str>)>(h.inbox, { mut b =>
+        let list: Vec<Note> = []
+        let words: Vec<str> = []
+        for n in b.notes {
+            list.push(n)
+            if n.kind == .Command {
+                let at = n.a >> 32
+                words.push(std.text.from_utf8_lossy(b.said[at..at + (n.a & 0xffffffff)]))
+            }
+        }
+        // Emptied, but the room stays.
+        b.notes.clear()
+        b.said_n = 0
+        (list, words)
+    }) ?? ([], [])
+}
+
+/// Whether something was heard that nobody has taken yet.
+pub fn Host.mail(h: Host) -> bool {
+    std.hot.try_with_box_mut<Inbox, bool>(h.inbox, { mut b => b.notes.len() > 0 }) ?? false
+}
+
+/// Registers a shortcut with Windows; it arrives as `Heard.Hotkey` with this number. False when
+/// something else has it already.
+pub fn Host.hotkey(mut h: Host, id: i32, k: Hotkey) -> bool needs { Sys, std.sys.Env } {
+    // Only F13 to F24, which no keyboard here has.
+    if h.trial && !(k.vk >= 0x7C && k.vk <= 0x87) {
+        // Or as if Windows kept it, for tests of the helper.
+        return std.sys.Env.var_non_empty("BLOODWIDOW_HELPER") is .None
+    }
+    let mods: u32 = 0x4000
+    if k.alt { mods |= 1 }
+    if k.ctrl { mods |= 2 }
+    if k.shift { mods |= 4 }
+    if k.win { mods |= 8 }
+    if Win.register_hotkey(h.hwnd, id, mods, k.vk) == 0 { return false }
+    h.hotkeys.push(id)
+    true
+}
+
+pub fn Host.free_hotkeys(mut h: Host) needs { Sys } {
+    for id in h.hotkeys { let _ = Win.unregister_hotkey(h.hwnd, id) }
+    h.hotkeys = []
+}
+
+/// Puts the icon in the tray (again, if Explorer lost it).
+pub fn Host.tray(mut h: Host, pic: Pic) -> bool needs { Sys } {
+    if h.icon == 0 { h.icon = to_icon(pic) }
+    let t = TrayIcon { hwnd: h.hwnd, flags: 0x87, icon: h.icon }
+    let tip = wide("Blood Widow")
+    for i in 0..tip.len() { t.tip[i] = tip[i] }
+    let ok = Win.tray(0, t) != 0
+    let _ = Win.tray(4, t)
+    ok
+}
+
+/// Another size of the picture in the tray, for another scale.
+pub fn Host.retray(mut h: Host, pic: Pic) needs { Sys } {
+    let old = h.icon
+    let new = to_icon(pic)
+    if old == 0 || new == 0 { return }
+    h.icon = new
+    let _ = Win.tray(1, TrayIcon { hwnd: h.hwnd, flags: 2, icon: new })
+    let _ = Win.destroy_icon(old)
+}
+
+pub fn Host.untray(h: Host) needs { Sys } {
+    if h.icon != 0 { let _ = Win.tray(2, TrayIcon { hwnd: h.hwnd }) }
+}
+
+/// The tray menu, at the pointer. Returns the number of what was picked, 0 for nothing.
+pub fn Host.menu(h: Host, items: [str]) -> u32 needs { Sys } {
+    let m = Win.new_menu()
+    for i in 0..items.len() {
+        if items[i].len() == 0 { let _ = Win.menu_add(m, 0x800, 0, wide("")) } else { let _ = Win.menu_add(m, 0, i + 1, wide(items[i])) }
+    }
+    let p = Point {}
+    let _ = Win.cursor(mut p)
+    // Without this the menu stays when one clicks elsewhere.
+    let _ = Win.set_foreground(h.hwnd)
+    let picked = Win.menu_show(m, 0x0182, p.x, p.y, h.hwnd, 0)
+    let _ = Win.post(h.hwnd, 0, 0, 0)
+    let _ = Win.menu_destroy(m)
+    picked.to_u32()
+}
+
+/// A picture as a Windows icon.
+priv fn to_icon(pic: Pic) -> u64 needs { Sys } {
+    let bits: u64 = 0
+    let color = Win.dib_section(0, BmpHeader { width: pic.w.to_i32(), height: -pic.h.to_i32() }, 0, mut bits, 0, 0)
+    if color == 0 { return 0 }
+    let _ = Win.memcpy_out(bits, pic.px, pic.px.len())
+    let mask = Win.create_bitmap(pic.w.to_i32(), pic.h.to_i32(), 1, 1, 0)
+    let icon = Win.create_icon(IconInfo { mask, color })
+    let _ = Win.delete_object(color)
+    let _ = Win.delete_object(mask)
+    icon
+}
+
+/// Hands `words` to the copy that is already running. False when there is none.
+priv fn tell_running(words: str) -> bool needs { Sys, std.sys.Env } {
+    let other = Win.find_window(wide("Static"), wide(host_name()))
+    if other == 0 { return false }
+    // It may come to the front in our place.
+    let pid: u32 = 0
+    let _ = Win.window_pid(other, mut pid)
+    let _ = Win.allow_foreground(pid)
+    let bytes: Vec<u8> = []
+    bytes.push_str(words)
+    let room = Win.heap_alloc(Win.heap(), 0, bytes.len() + 1)
+    let _ = Win.memcpy_out(room, bytes, bytes.len())
+    let answer: u64 = 0
+    let sent = Win.send_data(other, 0x004A, 0, CopyData { tag: COMMAND_TAG, n: bytes.len().to_u32(), data: room }, 2, 3000, mut answer)
+    let _ = Win.heap_free(Win.heap(), 0, room)
+    sent != 0 && answer == 1
+}

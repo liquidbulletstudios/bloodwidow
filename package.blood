@@ -1,0 +1,44 @@
+Package {
+    name: "bloodwidow"
+    version: "0.2.1"
+    entry: "bloodwidow.main"
+    windows: Windows {
+        icon: "assets/blood-widow.ico"
+        product: "Blood Widow"
+        description: "Blood Widow - fast screenshots"
+        company: "LIQUIDBULLET Studios LLC"
+        copyright: "Copyright (c) LIQUIDBULLET Studios LLC"
+    }
+    src: "src"
+    deps: [
+        Dep { name: "ui", source: .Workspace, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "AddFontResourceExW", "AllowSetForegroundWindow", "AppendMenuW", "AttachThreadInput", "BitBlt", "blood_win_hwnd_for_host", "blood_win_lend_device", "blood_win_rest", "blood_win_frame_ready", "blood_win_sleep", "blood_win_set_titlebar",
+            "blood_win_set_window_icon", "blood_win_system_appearance", "bloodwidow_host_proc", "bloodwidow_key_hook", "bloodwidow_live_editor",
+            "bloodwidow_live_home", "bloodwidow_copy_opaque", "bloodwidow_wic_open", "bloodwidow_wic_take", "bloodwidow_doze", "bloodwidow_ocr", "bloodwidow_windows", "bloodwidow_ring", "bloodwidow_film", "bloodwidow_wheel", "bloodwidow_pointer_to", "bloodwidow_fetch", "bloodwidow_download", "bloodwidow_rouse", "bloodwidow_pointer_proc", "bloodwidow_pointer_look", "bloodwidow_pointer_base", "bloodwidow_pointer_ride", "bloodwidow_pointer_drop", "bloodwidow_pointer_onto", "bloodwidow_pointer_count", "bloodwidow_twin", "bloodwidow_twin_drop", "bloodwidow_on_top", "bloodwidow_keys_watch", "bloodwidow_keys_leave", "bloodwidow_beside_ready", "bloodwidow_beside_uncloak", "bloodwidow_beside_uncloaked", "bloodwidow_chain_make", "bloodwidow_chain_content", "bloodwidow_chain_part", "bloodwidow_chain_show", "bloodwidow_chain_timed", "bloodwidow_chain_blank", "bloodwidow_chain_warm", "bloodwidow_chain_took", "bloodwidow_chain_drop", "blood_win_see_through", "bloodwidow_png", "bloodwidow_png_take", "bloodwidow_addr", "bloodwidow_shrink", "CallNextHookEx", "CallWindowProcW", "CloseClipboard", "CloseHandle", "CoCreateInstance",
+            "CoInitializeEx", "CoTaskMemFree", "CreateBitmap", "CreateCompatibleDC", "CreateDIBSection", "CreateDXGIFactory1", "CreateFontW", "CreateIconIndirect",
+            "CreatePopupMenu", "CreateProcessW", "CreateRectRgn", "CreateWindowExW", "D3D11CreateDevice", "D3DKMTSetProcessSchedulingPriorityClass",
+            "DCompositionCreateDevice", "DefWindowProcW", "DeleteDC", "DeleteObject", "DestroyIcon", "DestroyMenu", "DestroyWindow", "DispatchMessageW",
+            "DisplayConfigGetDeviceInfo", "DragAcceptFiles", "DragFinish", "DragQueryFileW", "DwmFlush", "DwmGetWindowAttribute", "DwmSetWindowAttribute",
+            "EmptyClipboard", "EndMenu", "FindWindowW", "GdiFlush", "GetAsyncKeyState", "GetClientRect", "GetClipboardData", "GetClipboardOwner",
+            "GetCurrentProcess", "GetCurrentThread", "GetCurrentThreadId", "GetCursorPos", "GetDC", "GetDisplayConfigBufferSizes", "GetDpiForMonitor",
+            "GetDpiForSystem", "GetDpiForWindow", "GetForegroundWindow", "GetLastError", "GetLocalTime", "GetModuleFileNameW", "GetModuleHandleW", "GetMonitorInfoW",
+            "GetOpenFileNameW", "GetProcessHeap", "GetProcessTimes", "GetProcessWindowStation", "GetPropW", "GetSaveFileNameW", "GetTextExtentPoint32W",
+            "GetThreadDesktop", "GetUserObjectInformationW", "GetWindowLongPtrW", "GetWindowRect", "GetWindowThreadProcessId", "GlobalAlloc", "GlobalFree",
+            "GlobalLock", "GlobalSize", "GlobalUnlock", "MessageBoxW", "HeapAlloc", "HeapFree", "IsClipboardFormatAvailable", "IsIconic", "IsZoomed", "K32GetProcessMemoryInfo", "keybd_event", "LoadCursorW",
+            "lstrlenW", "memcpy", "MonitorFromPoint", "MultiByteToWideChar", "MsgWaitForMultipleObjectsEx", "OpenClipboard", "OpenProcess", "PeekMessageW", "PostMessageW",
+            "PostThreadMessageW", "PrintWindow", "QueryDisplayConfig", "RegDeleteKeyValueW", "RegGetValueW", "RegisterClipboardFormatW", "RegisterHotKey",
+            "RegisterWindowMessageW", "RegSetKeyValueW", "ReleaseDC", "ScreenToClient", "SelectObject", "SendMessageTimeoutW", "SetBkMode", "SetClipboardData",
+            "SetCursor", "SetForegroundWindow", "SetPriorityClass", "SetProcessDpiAwarenessContext", "SetProcessWorkingSetSizeEx", "SetPropW", "SetTextAlign",
+            "SetTextColor", "SetThreadPriority", "SetWindowDisplayAffinity", "SetWindowLongPtrW", "SetWindowPos", "SetWindowRgn", "SetWindowsHookExW",
+            "Shell_NotifyIconW", "ShellExecuteW", "SHGetFolderPathW", "ShowWindow", "Sleep", "StretchDIBits", "SystemParametersInfoW", "TerminateProcess",
+            "PlaySoundW", "TextOutW", "timeBeginPeriod", "timeEndPeriod", "TlsAlloc", "TlsFree", "TlsGetValue", "TlsSetValue", "TrackPopupMenuEx", "UnhookWindowsHookEx",
+            "UnregisterHotKey", "WaitForSingleObject", "WindowFromPoint", "WTSRegisterSessionNotification", "WTSUnRegisterSessionNotification", "@indirect",
+        ]
+        windows: Link { c_sources: ["win/ocr_win.c", "win/rest_win.c", "win/windows_win.c", "win/news_win.c", "win/scroll_win.c", "win/record_win.c", "win/png_win.c", "win/pointer_win.c", "win/beside_win.c", "win/chain_win.c", "win/wic_win.c"], c_flags: ["-std=c23"], libs: ["mfuuid", "uuid", "dxguid", "runtimeobject", "user32", "gdi32", "dwmapi", "winmm", "dxgi", "d3d11", "dcomp", "shell32", "wtsapi32", "shcore", "comdlg32", "ole32", "advapi32", "kernel32", "libvcruntime"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/DELAYLOAD:comdlg32.dll", "-Wl,/DELAYLOAD:ws2_32.dll", "-Wl,/DELAYLOAD:oleaut32.dll", "-Wl,/DELAYLOAD:bcrypt.dll"] }
+    } }
+}

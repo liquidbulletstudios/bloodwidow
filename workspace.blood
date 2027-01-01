@@ -1,0 +1,4 @@
+/// Blood Widow and its own copy of Blood's UI library (see vendor/README.md).
+Workspace {
+    members: [".", "vendor/**"]
+}

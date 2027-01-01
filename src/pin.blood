@@ -1,0 +1,275 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Pinned captures: windows without a border, always on top, that show a picture. Drag one to
+/// move it, turn the wheel to zoom, double-click or press Esc to close it. Under the pointer it
+/// shows a few buttons and is framed the way a capture is framed.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum PinMsg { Copy, Edit, Close }
+
+/// A pin as it is drawn.
+pub struct PinView {
+    k: Look
+    pic: ui.ImageId = ui.ImageId.none()
+    /// The window's size and one pixel, in points.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    px: f32 = 1.0
+    zoom: f32 = 1.0
+    /// Says how far it is zoomed, for a moment after a change.
+    says_zoom: bool = false
+    over: bool = false
+    front: bool = false
+    asked: Option<PinMsg> = .None
+}
+
+pub struct Pin {
+    pane: Pane<PinMsg>
+    view: PinView
+    shot: Shot
+    /// The picture's size.
+    w: u32 = 0
+    h: u32 = 0
+    /// Where the window is, in pixels, and its display scale.
+    at: Area = Area {}
+    scale: f32 = 1.0
+    /// Where the pointer and the window were when it was taken hold of.
+    held: Option<(Spot, Spot)> = .None
+    /// The last press, to know a double click.
+    pressed: u64 = 0
+    pressed_at: Spot = Spot {}
+    /// When the zoom stops being said, and when the picture is redone for its new size.
+    zoom_until: u64 = 0
+    refine_at: u64 = 0
+    refined: bool = false
+    closed: bool = false
+    trial: bool = false
+    pointer: Spot = Spot {}
+}
+
+priv const PIN_LEAST: i32 = 24
+priv const ZOOM_SAYS: u64 = 900_000_000
+priv const DOUBLE_CLICK: u64 = 500_000_000
+
+/// The buttons, at the top right of a pin `w` wide.
+priv fn pin_bar(w: f32) -> ui.Rect { box(w - 104.0, 8.0, 96.0, 36.0) }
+
+pub fn PinView.has_bar(p: PinView) -> bool { p.over && p.w >= 120.0 && p.h >= 50.0 }
+
+priv fn draw_pin(p: PinView, mut v: ui.View<PinMsg>) {
+    let k = p.k
+    let style = v.style(ui.Style { bg: .Some(k.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+        if !p.pic.is_none() { v.image("pic", ui.Size { w: p.w, h: p.h }, p.pic) }
+        v.stack("over", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let e = p.px
+            for r in [box(0.0, 0.0, p.w, e), box(0.0, p.h - e, p.w, e), box(0.0, e, e, p.h - e * 2.0), box(p.w - e, e, e, p.h - e * 2.0)] { fill(mut v, r, k.line, 0.0) }
+            if p.over || p.front { paint_brackets(mut v, box(0.0, 0.0, p.w, p.h), std.f32.clamp(std.f32.min(p.w, p.h) * 0.25, 6.0, 18.0), 2.0, k.selection) }
+            if p.says_zoom {
+                let text = "${std.f32.round(p.zoom * 100.0).to_i32()}%"
+                paint_tag(mut v, k, 10.0, p.h - 34.0, text, 1.0)
+            }
+            if p.has_bar() {
+                let panel = v.style(panel_style(k, 10.0, 1.0))
+                put(mut v, "bar", pin_bar(p.w), panel) { mut v =>
+                    v.row("row", ui.Box { pad: ui.Insets.all(3.0) }) { mut v =>
+                        button(mut v, "copy", k, Face { kind: .Quiet, icon: .Some(.Copy), says: "Copy", h: 30.0, on_panel: true }, .Copy)
+                        button(mut v, "edit", k, Face { kind: .Quiet, icon: .Some(.Edit), says: "Edit", h: 30.0, on_panel: true }, .Edit)
+                        button(mut v, "close", k, Face { kind: .Quiet, icon: .Some(.Close), says: "Close", h: 30.0, on_panel: true }, .Close)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn on_pin(mut p: PinView, move m: PinMsg, move cmds: ui.Cmds<PinMsg>) -> ui.Cmds<PinMsg> {
+    p.asked = .Some(m)
+    cmds
+}
+
+/// Shows a picture where it was taken, or in the middle of the display with the pointer. The pin
+/// holds on to `shot` until it is closed.
+pub fn Pin.open(shot: Shot, at: Option<Area>, k: Look, trial: bool) -> Option<Pin> needs { Sys, ui.WindowHost } {
+    let pic = shot.pic()
+    let d = display_at(match at { .Some(a) => .Some(a.mid()), .None => .None })
+    let zoom = std.f32.min(std.f32.min(d.whole.w.to_f32() * 0.9 / pic.w.to_f32(), d.whole.h.to_f32() * 0.9 / pic.h.to_f32()), 1.0)
+    let mode = ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .Activating }
+    let .Some(pane) = Pane.open<PinMsg>(pic.w.to_f32() * zoom / d.scale, pic.h.to_f32() * zoom / d.scale, "Blood Widow Pin", k.p.light, mode) else { return .None }
+    let _ = load_fonts(mut pane.sh)
+    let p = Pin { pane: move pane, view: PinView { k, zoom, front: true }, shot, w: pic.w, h: pic.h, trial }
+    // Its edges are the picture's edges.
+    let _ = window_trait(p.pane.window, 33, 1)
+    let _ = window_trait(p.pane.window, 34, 0xFFFFFFFE)
+    if trial { hook_pointer(p.pane.window, true) }
+    let z = p.zoomed_size()
+    p.at = match at { .Some(a) => area(a.x, a.y, z.0, z.1), .None => area(d.whole.x + (d.whole.w - z.0) / 2, d.whole.y + (d.whole.h - z.1) / 2, z.0, z.1) }
+    p.refine(pic)
+    p.put(false)
+    let _ = p.hear(0)
+    let _ = p.show()
+    p.put(true)
+    take_keyboard(p.pane.window, trial)
+    .Some(p)
+}
+
+/// The window's size in pixels at this zoom.
+pub fn Pin.zoomed_size(p: Pin) -> (i32, i32) {
+    (std.num.max<i32>(std.f32.round(p.w.to_f32() * p.view.zoom).to_i32(), PIN_LEAST), std.num.max<i32>(std.f32.round(p.h.to_f32() * p.view.zoom).to_i32(), PIN_LEAST))
+}
+
+priv fn Pin.put(mut p: Pin, show: bool) needs { Win } {
+    let _ = Win.place(p.pane.window, -1, p.at.x, p.at.y, p.at.w, p.at.h, if show { 0x0050 } else { 0x0010 })
+}
+
+/// Gives the graphics card the picture: shrunk with care where it is shown much smaller, for the
+/// card itself would skip pixels then.
+priv fn Pin.refine(mut p: Pin, pic: Pic) needs { ui.WindowHost } {
+    let .Some(slot) = ui.ExternalSlot.new(1) else { return }
+    let small = p.view.zoom < 0.95
+    if !small && p.refined == false && !p.view.pic.is_none() { return }
+    let ok = if small {
+        let q = pic.sized(p.at.w.to_u32(), p.at.h.to_u32())
+        p.pane.sh.upload_external(slot, q.px, q.w.to_u64(), q.h.to_u64(), .Bgra8)
+    } else {
+        p.pane.sh.upload_external(slot, pic.px, pic.w.to_u64(), pic.h.to_u64(), .Bgra8)
+    }
+    if ok { p.view.pic = ui.ImageId.external(slot) }
+    p.refined = small
+    p.pane.dirty = true
+}
+
+pub fn Pin.hear(mut p: Pin, wait: u64) -> bool needs { Sys, ui.WindowHost } {
+    let evs = no_events()
+    let n = p.pane.sh.poll_window(wait, mut evs, mut p.pane.scene, ui.OutlineText {})
+    for i in 0..n {
+        p.pane.saw(evs[i])
+        p.act(evs[i])
+    }
+    n > 0
+}
+
+/// The pointer's place on the desktop. The system's own is right even while the window moves
+/// under it.
+priv fn Pin.pointer_at(p: Pin) -> Spot needs { Win } {
+    if p.trial { return p.pointer }
+    let c = Point {}
+    let _ = Win.cursor(mut c)
+    spot(c.x, c.y)
+}
+
+/// Wheel events come in points; this is how many notches they are.
+priv fn wheel_steps(b: i32, page: f32) -> f32 needs { Win } {
+    let lines: i32 = 3
+    let _ = Win.setting(0x68, 0, mut lines, 0)
+    let one = if lines < 0 { std.f32.clamp(page, 24.0, 16384.0) } else { std.num.clamp<i32>(lines, 1, 100).to_f32() * 8.0 }
+    b.to_f32() / 16.0 / one
+}
+
+priv fn Pin.act(mut p: Pin, ev: ui.engine.HostEvent) needs { Sys, ui.WindowHost } {
+    let kind = ev.kind
+    if kind == ui.engine.EV_TICK {
+        let _ = p.pane.route(mut p.view, ev, draw_pin, on_pin)
+        return
+    }
+    if kind == ui.engine.EV_QUIT {
+        p.closed = true
+        return
+    }
+    let mouse = kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP
+    let on = ev.a >= 0 && ev.b >= 0
+    if p.trial && mouse && on { p.pointer = spot(p.at.x + (ev.a.to_f32() * p.scale / 16.0).to_i32(), p.at.y + (ev.b.to_f32() * p.scale / 16.0).to_i32()) }
+    if kind == ui.engine.EV_FOCUS { p.view.front = true }
+    if kind == ui.engine.EV_BLUR {
+        p.view.front = false
+        p.held = .None
+    }
+    if kind == ui.engine.EV_MOVE {
+        p.view.over = on || p.held is .Some(_)
+        if p.held is .Some(h) {
+            let q = p.pointer_at()
+            p.at = area(h.1.x + q.x - h.0.x, h.1.y + q.y - h.0.y, p.at.w, p.at.h)
+            p.put(true)
+            return
+        }
+    }
+    let left = ui.engine.button_from_mods(ev.mods) is .Left
+    if kind == ui.engine.EV_UP && left && p.held is .Some(_) {
+        p.held = .None
+        return
+    }
+    if kind == ui.engine.EV_DOWN && left && !(p.view.has_bar() && inside(pin_bar(p.view.w), ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)) {
+        let q = p.pointer_at()
+        let near = area(p.pressed_at.x - 4, p.pressed_at.y - 4, 9, 9).has(q)
+        if near && p.pressed != 0 && ev.t_ns < p.pressed + DOUBLE_CLICK {
+            p.closed = true
+            return
+        }
+        p.pressed = ev.t_ns
+        p.pressed_at = q
+        p.held = .Some((q, spot(p.at.x, p.at.y)))
+        return
+    }
+    if kind == ui.engine.EV_SCROLL && ev.b != 0 {
+        p.zoom_by(std.f32.pow(1.1, std.f32.clamp(wheel_steps(ev.b, p.view.h), -4.0, 4.0)), ev.t_ns)
+        return
+    }
+    if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT {
+        let code = if ev.a >= 97 && ev.a <= 122 { ev.a - 32 } else { ev.a }
+        let ctrl = ev.mods & 1 != 0
+        if code == 27 { p.closed = true }
+        if code == 67 && ctrl { p.view.asked = .Some(.Copy) }
+        if code == 69 && !ctrl { p.view.asked = .Some(.Edit) }
+    }
+    let _ = p.pane.route(mut p.view, ev, draw_pin, on_pin)
+}
+
+/// Zooms; the top left corner stays where it is.
+priv fn Pin.zoom_by(mut p: Pin, factor: f32, now: u64) needs { Win } {
+    p.view.zoom = std.f32.clamp(p.view.zoom * factor, 0.1, 8.0)
+    let z = p.zoomed_size()
+    p.at = area(p.at.x, p.at.y, z.0, z.1)
+    p.put(true)
+    p.view.says_zoom = true
+    p.zoom_until = now + ZOOM_SAYS
+    p.refine_at = now + 140_000_000
+}
+
+/// Draws what is due and gives the time of the next change (0: none).
+pub fn Pin.show(mut p: Pin) -> u64 needs { Sys, ui.WindowHost } {
+    let now = std.perf.now_ns()
+    if p.zoom_until != 0 && now >= p.zoom_until {
+        p.zoom_until = 0
+        p.view.says_zoom = false
+        p.pane.dirty = true
+    }
+    if p.refine_at != 0 && now >= p.refine_at {
+        p.refine_at = 0
+        if p.view.zoom < 0.95 || p.refined { p.refine(p.shot.pic()) }
+    }
+    // It keeps its size in pixels when it is moved to a display with another scale.
+    let r = Rect {}
+    if Win.window_rect(p.pane.window, mut r) != 0 && (r.area().w != p.at.w || r.area().h != p.at.h) {
+        p.put(true)
+        p.pane.dirty = true
+    }
+    p.scale = p.pane.scale()
+    p.pane.at_scale(p.scale)
+    p.view.px = 1.0 / p.scale
+    p.view.w = p.at.w.to_f32() / p.scale
+    p.view.h = p.at.h.to_f32() / p.scale
+    let _ = p.pane.draw(p.view, false, draw_pin)
+    sooner(p.zoom_until, p.refine_at)
+}
+
+pub fn Pin.dress(mut p: Pin, k: Look) {
+    p.view.k = k
+    p.pane.dirty = true
+}
+
+pub fn Pin.close(mut p: Pin) needs { Sys, ui.WindowHost } {
+    let _ = Win.show(p.pane.window, 0)
+    p.pane.close()
+    p.shot.drop()
+}

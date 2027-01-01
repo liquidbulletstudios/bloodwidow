@@ -1,0 +1,156 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The small bar beside an area that is being scrolled or recorded: it says how far that has got
+/// and has the buttons to end it. It never takes the keyboard, and no picture of the screen has it.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum RemoteMsg { Stop, Pause, Drop }
+
+@derive(Copy, Eq)
+pub enum RemoteKind { Scroll, Record }
+
+pub struct RemoteView {
+    k: Look
+    kind: RemoteKind
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// What it says, how far it has got.
+    says: str = ""
+    count: str = ""
+    paused: bool = false
+    asked: Vec<RemoteMsg> = []
+}
+
+pub struct Remote {
+    pane: Pane<RemoteMsg>
+    view: RemoteView
+    /// Where it is, in pixels.
+    at: Area = Area {}
+    scale: f32 = 1.0
+    /// Where the pointer and the bar were when it was taken hold of.
+    held: Option<(Spot, Spot)> = .None
+    trial: bool = false
+    pointer: Spot = Spot {}
+}
+
+priv const REMOTE_H: f32 = 48.0
+
+priv fn remote_width(kind: RemoteKind) -> f32 { match kind { .Scroll => 536.0, .Record => 266.0 } }
+
+/// Where its buttons begin.
+priv fn remote_buttons(v: RemoteView) -> f32 { match v.kind { .Scroll => v.w - 131.0, .Record => 100.0 } }
+
+priv fn draw_remote(s: RemoteView, mut v: ui.View<RemoteMsg>) {
+    let k = s.k
+    let style = v.style(ui.Style { bg: .Some(k.raised) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+        if s.kind == .Scroll {
+            words(mut v, box(18.0, 0.0, 74.0, s.h), s.says, strong(13.5), k.text)
+            words(mut v, box(92.0, 0.0, 90.0, s.h), s.count, mono(13.0), k.text)
+            words(mut v, box(180.0, 0.0, s.w - 180.0 - 145.0, s.h), if s.paused { "Point at the page to go on" } else { "Goes to the end by itself" }, ui.Font.aligned(12.5, ui.FACE_REGULAR, .Right), k.dim)
+            put(mut v, "drop", box(s.w - 125.0, 7.0, 34.0, 34.0), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { kind: .Quiet, icon: .Some(.Bin), says: "Discard", h: 34.0, on_panel: true }, .Drop) }
+            put(mut v, "stop", box(s.w - 87.0, 7.0, 80.0, 34.0), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { kind: .Primary, label: "Done", h: 34.0, w: 80.0 }, .Stop) }
+        } else {
+            // The light is on while it records.
+            fill(mut v, box(18.0, s.h / 2.0 - 5.0, 10.0, 10.0), if s.paused { k.faint } else { ink(RED) }, k.round(5.0))
+            words(mut v, box(38.0, 0.0, 60.0, s.h), s.count, mono(13.5), if s.paused { k.dim } else { k.text })
+            let quiet = Face { kind: .Quiet, h: 34.0, on_panel: true }
+            put(mut v, "pause", box(100.0, 7.0, 34.0, 34.0), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { icon: .Some(if s.paused { .Resume } else { .Pause }), says: if s.paused { "Go on" } else { "Pause" }, ..quiet.clone() }, .Pause) }
+            put(mut v, "drop", box(136.0, 7.0, 34.0, 34.0), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { icon: .Some(.Bin), says: "Discard", ..quiet.clone() }, .Drop) }
+            put(mut v, "stop", box(s.w - 87.0, 7.0, 80.0, 34.0), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { kind: .Primary, icon: .Some(.Stop), label: "Stop", h: 34.0, w: 80.0 }, .Stop) }
+        }
+    }
+}
+
+priv fn on_remote(mut s: RemoteView, move m: RemoteMsg, move cmds: ui.Cmds<RemoteMsg>) -> ui.Cmds<RemoteMsg> {
+    s.asked.push(m)
+    cmds
+}
+
+/// Shows it beside `around`, on the display that has the most of it.
+pub fn Remote.open(kind: RemoteKind, around: Area, k: Look, trial: bool) -> Option<Remote> needs { Sys, ui.WindowHost } {
+    let w = remote_width(kind)
+    let mode = ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .NonActivating }
+    let .Some(pane) = Pane.open<RemoteMsg>(w, REMOTE_H, "Blood Widow", k.p.light, mode) else { return .None }
+    let _ = load_fonts(mut pane.sh)
+    let _ = window_trait(pane.window, 33, 2)
+    let _ = window_trait(pane.window, 34, 0xFFFFFFFE)
+    let _ = Win.exclude(pane.window, 0x11)
+    if trial { hook_pointer(pane.window, true) }
+    let d = display_at(.Some(around.mid()))
+    let z = d.scale
+    // The part of it on that display: for a whole one the bar goes inside, at the bottom.
+    let on = around.overlap(d.whole) ?? d.whole
+    let r = bar_place(rect_of_area(on), rect_of_area(d.whole), std.f32.ceil(w * z), std.f32.ceil(REMOTE_H * z), z)
+    let s = Remote { pane: move pane, view: RemoteView { k, kind, w, h: REMOTE_H }, scale: z, trial, at: area(r.x.to_i32(), r.y.to_i32(), r.w.to_i32(), r.h.to_i32()) }
+    s.put(false)
+    let _ = s.hear(0)
+    let _ = s.show()
+    s.put(true)
+    .Some(s)
+}
+
+priv fn rect_of_area(a: Area) -> ui.Rect { box(a.x.to_f32(), a.y.to_f32(), a.w.to_f32(), a.h.to_f32()) }
+
+priv fn Remote.put(s: Remote, show: bool) needs { Win } { let _ = Win.place(s.pane.window, -1, s.at.x, s.at.y, s.at.w, s.at.h, if show { 0x0050 } else { 0x0010 }) }
+
+pub fn Remote.say(mut s: Remote, says: str, count: str, paused: bool) {
+    if s.view.says == says && s.view.count == count && s.view.paused == paused { return }
+    s.view.says = says.clone()
+    s.view.count = count.clone()
+    s.view.paused = paused
+    s.pane.dirty = true
+}
+
+pub fn Remote.hear(mut s: Remote, wait: u64) -> bool needs { Sys, ui.WindowHost } {
+    let evs = no_events()
+    let n = s.pane.sh.poll_window(wait, mut evs, mut s.pane.scene, ui.OutlineText {})
+    for i in 0..n {
+        s.pane.saw(evs[i])
+        s.act(evs[i])
+    }
+    n > 0
+}
+
+priv fn Remote.pointer_at(s: Remote) -> Spot needs { Win } {
+    if s.trial { return s.pointer }
+    let c = Point {}
+    let _ = Win.cursor(mut c)
+    spot(c.x, c.y)
+}
+
+/// Its buttons work, and by the rest of it one can drag it out of the way.
+priv fn Remote.act(mut s: Remote, ev: ui.engine.HostEvent) needs { Sys, ui.WindowHost } {
+    let kind = ev.kind
+    let mouse = kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP
+    if s.trial && mouse && ev.a >= 0 && ev.b >= 0 { s.pointer = spot(s.at.x + (ev.a.to_f32() * s.scale / 16.0).to_i32(), s.at.y + (ev.b.to_f32() * s.scale / 16.0).to_i32()) }
+    if kind == ui.engine.EV_MOVE {
+        if s.held is .Some(h) {
+            let q = s.pointer_at()
+            s.at = area(h.1.x + q.x - h.0.x, h.1.y + q.y - h.0.y, s.at.w, s.at.h)
+            s.put(true)
+            return
+        }
+    }
+    let left = ui.engine.button_from_mods(ev.mods) is .Left
+    if kind == ui.engine.EV_UP && left && s.held is .Some(_) {
+        s.held = .None
+        return
+    }
+    if kind == ui.engine.EV_DOWN && left && ev.a.to_f32() / 16.0 < remote_buttons(s.view) {
+        s.held = .Some((s.pointer_at(), spot(s.at.x, s.at.y)))
+        return
+    }
+    let _ = s.pane.route(mut s.view, ev, draw_remote, on_remote)
+}
+
+/// Draws a frame if one is due. Gives the time of the next, 0 for none.
+pub fn Remote.show(mut s: Remote) -> u64 needs { Sys, ui.WindowHost } {
+    s.pane.at_scale(s.pane.scale())
+    let due = s.pane.tip(std.perf.now_ns())
+    let _ = s.pane.draw(s.view, false, draw_remote)
+    due
+}
+
+pub fn Remote.close(mut s: Remote) needs { ui.WindowHost } { s.pane.close() }

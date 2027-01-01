@@ -1,0 +1,586 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The editor as it is drawn: the tools at the left, what the one in hand can do, the layers and
+/// the backdrop at the right, and between them the picture.
+namespace bloodwidow
+
+pub enum EditMsg {
+    Undo, Redo, Pin, Save, Copy
+    Take { tool: Tool }
+    Ink { c: Rgb }
+    Hex { text: str }
+    /// Enter or Esc in the field for a colour.
+    Leave
+    Style { filled: bool }
+    /// `done` when the mouse has let go.
+    Size { to: f32, done: bool }
+    Alpha { to: f32, done: bool }
+    Uncrop, Fit, Actual, Closer, Farther
+    Turn { how: Turn }
+    AddPicture, Hunt
+    Choose { i: u64 }
+    Hide { i: u64 }
+    Delete, Double, Raise, Lower
+    Back { kind: u64 }
+    BackRoom { to: f32, done: bool }
+    BackRound { to: f32, done: bool }
+    BackShadow
+    CopyClose, Discard, Keep
+}
+
+/// The window as it opens for a small picture; in a bigger one the tools grow, up to `MOST_SCALE`.
+priv const EDIT_W: f32 = 1240.0
+priv const EDIT_H: f32 = 776.0
+/// The rail of tools, the panel, and the row under the picture, before they grow.
+priv const RAIL_W: f32 = 98.0
+priv const SIDE_W: f32 = 320.0
+priv const STATUS_H: f32 = 38.0
+/// What is on the panel keeps this far from its edges, and is this wide.
+priv const SIDE_PAD: f32 = 20.0
+priv const SIDE_IN: f32 = 280.0
+/// How much larger the controls in the title bar get at most: they have to fit in it.
+priv const MOST_BAR: f32 = 1.35
+/// The least space around the picture when all of it shows.
+priv const AROUND: f32 = 28.0
+priv const TOOL_W: f32 = 40.0
+/// From one colour to the next: the first and the last end where everything else on the panel does.
+priv const INK_STEP: f32 = 52.0
+priv const LAYER_H: f32 = 32.0
+
+/// The program's own red comes first: that is what a new mark gets.
+priv const INKS: [Rgb; 12] = [
+    RED, Rgb { r: 255, g: 122, b: 26 }, Rgb { r: 250, g: 204, b: 21 }, Rgb { r: 34, g: 197, b: 94 }
+    Rgb { r: 59, g: 130, b: 246 }, Rgb { r: 168, g: 85, b: 247 }, Rgb { r: 255, g: 255, b: 255 }, Rgb { r: 0, g: 0, b: 0 }
+    Rgb { r: 236, g: 72, b: 153 }, Rgb { r: 20, g: 184, b: 166 }, Rgb { r: 148, g: 146, b: 142 }, Rgb { r: 30, g: 58, b: 138 }
+]
+priv const INK_NAMES: [str; 12] = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "White", "Black", "Pink", "Teal", "Grey", "Navy"]
+
+/// How much larger the tools are in a window of this size. In steps, as on the main page.
+priv fn edit_scale(w: f32, h: f32) -> f32 {
+    let k = std.f32.clamp(std.f32.min(w / EDIT_W, h / EDIT_H), 1.0, MOST_SCALE)
+    std.f32.floor(k * 32.0) / 32.0
+}
+
+/// A mark as the list of layers shows it.
+pub struct LayerRow { icon: Icon, name: str, hidden: bool }
+
+pub struct EditView {
+    k: Look
+    /// The window's size and one pixel, in points.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    px: f32 = 1.0
+    /// How much larger than in a small window the tools are.
+    z: f32 = 1.0
+    /// The picture, as the graphics card shows it; looked at closely, strips with every pixel a
+    /// clean square instead. The marks lie over it.
+    pic: ui.ImageId = ui.ImageId.none()
+    ground: Vec<Placed> = []
+    layer: Vec<Placed> = []
+    /// How large the result is.
+    dims: str = ""
+    undo: bool = false
+    redo: bool = false
+    tool: Tool = .Arrow
+    /// What the options are about, and whether that is a mark that is selected.
+    subject: Tool = .Arrow
+    picked: Option<u64> = .None
+    /// It can go in front of the next one, or behind the one before.
+    higher: bool = false
+    lower: bool = false
+    ink: Rgb = RED
+    /// The colour as it is typed.
+    hex: str = ""
+    size: f32 = 4.0
+    filled: bool = false
+    alpha: u8 = 255
+    /// From the lowest to the topmost.
+    layers: Vec<LayerRow> = []
+    back: Backdrop = Backdrop {}
+    /// The picture is on its backdrop just now.
+    framed: bool = false
+    fit: bool = true
+    percent: i32 = 100
+    /// Where the pointer is on the picture, and the colour there.
+    where: str = ""
+    under: Option<Rgb> = .None
+    buttons: Buttons = Buttons {}
+    /// The picture and the part to keep, on the window.
+    paper: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    crop: Option<ui.Rect> = .None
+    /// Its size, while it is drawn.
+    crop_says: str = ""
+    /// The selected mark: a frame or a thin box around it, and its handles.
+    frame: Option<ui.Rect> = .None
+    outline: Option<ui.Rect> = .None
+    handles: Vec<Dot> = []
+    /// The text being typed, what is selected of it, and the caret.
+    typing: Option<ui.Rect> = .None
+    marked: Vec<ui.Rect> = []
+    caret: Option<ui.Rect> = .None
+    /// The caret is dark just now.
+    blink: bool = false
+    asking: bool = false
+    /// What is private is being looked for; what came of it.
+    hunting: bool = false
+    hunted: str = ""
+    asked: Vec<EditMsg> = []
+}
+
+/// The three parts around the picture, on whole pixels.
+priv fn EditView.snap(e: EditView, d: f32) -> f32 { std.f32.round(d * e.z / e.px) * e.px }
+priv fn EditView.rail(e: EditView) -> f32 { e.snap(RAIL_W) }
+priv fn EditView.side(e: EditView) -> f32 { e.snap(SIDE_W) }
+priv fn EditView.foot(e: EditView) -> f32 { e.snap(STATUS_H) }
+
+/// The part of the window that is for the picture.
+pub fn EditView.room(e: EditView) -> ui.Rect { box(e.rail(), TITLE_H, std.f32.max(e.w - e.rail() - e.side(), 60.0), std.f32.max(e.h - TITLE_H - e.foot(), 60.0)) }
+
+/// Whether the pointer is on something other than the picture.
+pub fn EditView.over_tools(e: EditView, x: f32, y: f32) -> bool { e.asking || !inside(e.room(), x, y) }
+
+priv fn on_editor(mut e: EditView, move m: EditMsg, move cmds: ui.Cmds<EditMsg>) -> ui.Cmds<EditMsg> {
+    if m is .Leave { cmds.focus(ui.Id.none()) }
+    e.asked.push(m)
+    cmds
+}
+
+/// The two groups of controls in the title bar, to tell Windows about them.
+priv fn history_id() -> ui.Id { ui.Id.root().child("root").child("bar").child("history").child("at") }
+
+priv fn result_id() -> ui.Id { ui.Id.root().child("root").child("bar").child("result").child("at") }
+
+/// The field a colour is typed into.
+priv fn hex_id() -> ui.Id { ui.Id.root().child("root").child("panel").child("at").child("hex").child("at").child("f") }
+
+priv fn draw_editor(e: EditView, mut v: ui.View<EditMsg>) {
+    let k = e.k
+    let bg = v.style(ui.Style { bg: .Some(k.bg) })
+    // The tools around the picture are of one piece; what is left dark is the picture's.
+    let side = v.style(ui.Style { bg: .Some(k.raised), overlay: true })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Leave)
+        v.key(.Escape, ui.Mods {}, .Leave)
+        if e.ground.len() > 0 {
+            v.stack("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_placed(mut v, e.ground) }
+        } else if !e.pic.is_none() && right_of(e.paper) > 0.0 && below(e.paper) > 0.0 {
+            // Set against its lower right corner: the other one may lie outside of the window.
+            v.row("paper", ui.Box { w: fixed(right_of(e.paper)), h: fixed(below(e.paper)), align: .End, justify: .End }) { mut v =>
+                v.image("i", ui.Size { w: e.paper.w, h: e.paper.h }, e.pic)
+            }
+        }
+        v.stack("layer", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_placed(mut v, e.layer) }
+        v.stack("over", ui.Box { w: .Fill, h: .Fill }) { mut v => paint_over(e, mut v) }
+        put(mut v, "rail", box(0.0, TITLE_H, e.rail(), e.h - TITLE_H), side) { mut v => draw_rail(e, mut v) }
+        put(mut v, "panel", box(e.w - e.side(), TITLE_H, e.side(), e.h - TITLE_H), side) { mut v => draw_side(e, mut v) }
+        put(mut v, "status", box(e.rail(), e.h - e.foot(), e.w - e.rail() - e.side(), e.foot()), side) { mut v => draw_status(e, mut v) }
+        v.stack("bar", ui.Box { w: .Fill, h: fixed(TITLE_H), style: side }) { mut v => draw_edit_title(e, mut v) }
+        if e.asking { draw_question(e, mut v) }
+        let top = topmost(mut v)
+        v.stack("tips", ui.Box { w: .Fill, h: .Fill, style: top }) { mut v => draw_tip(mut v, k, e.w, e.h, e.z) }
+    }
+}
+
+/// What lies over the picture: the dim around the part to keep, and what belongs to the mark that
+/// is selected.
+priv fn paint_over(e: EditView, mut v: ui.View<EditMsg>) {
+    let k = e.k
+    let line = ink_a(k.p.selection, 210)
+    if e.crop is .Some(r) {
+        // Outside the crop it goes dim, as around a capture: what stays lit is what you get.
+        let o = e.paper
+        let dim = black_a((k.shade_inside() * 255.0).to_u8())
+        fill(mut v, box(o.x, o.y, o.w, r.y - o.y), dim, 0.0)
+        fill(mut v, box(o.x, below(r), o.w, below(o) - below(r)), dim, 0.0)
+        fill(mut v, box(o.x, r.y, r.x - o.x, r.h), dim, 0.0)
+        fill(mut v, box(right_of(r), r.y, right_of(o) - right_of(r), r.h), dim, 0.0)
+        paint_frame(mut v, k, r, 1.0, e.px, false, line)
+        if e.crop_says.len() > 0 { paint_tag(mut v, k, r.x - 3.0, r.y - 10.0 - 26.0 * e.z, e.crop_says, 1.05 * e.z) }
+    }
+    for r in e.marked { fill(mut v, r, ink_a(k.p.selection, 110), 0.0) }
+    if e.typing is .Some(r) { paint_frame(mut v, k, grown(r, 4.0), 0.8, e.px, false, line) }
+    if e.caret is .Some(r) { fill(mut v, r, ink(if e.filled { number_ink(e.ink) } else { e.ink }), 0.0) }
+    if e.frame is .Some(r) { paint_frame(mut v, k, grown(r, 4.0), 0.8, e.px, false, line) }
+    if e.outline is .Some(r) {
+        let _ = v.paint_rect(ui.PaintRect { at: grown(r, 0.5), fill: ui.Color.clear(), radius: 0.0, border_w: 1.0, border_color: k.selection })
+    }
+    for d in e.handles {
+        let _ = v.paint_rect(ui.PaintRect { at: box(d.x - 5.5, d.y - 5.5, 11.0, 11.0), fill: black_a(90), radius: 5.5 })
+        let _ = v.paint_rect(ui.PaintRect { at: box(d.x - 5.25, d.y - 5.25, 10.5, 10.5), fill: ink(WHITE), radius: 5.25, border_w: 1.5, border_color: k.selection })
+    }
+}
+
+priv fn draw_edit_title(e: EditView, mut v: ui.View<EditMsg>) {
+    let k = e.k
+    let z = std.f32.min(e.z, MOST_BAR)
+    paint_buttons(mut v, k, e.w, e.buttons)
+    draw_logo(mut v)
+    let one = Face { kind: .Quiet, icon_size: 18.0, on_panel: true, z }
+    let h = 34.0 * z
+    let y = std.f32.round((TITLE_H - h) / 2.0 / e.px) * e.px
+    put(mut v, "history", box(TITLE_END + 22.0, y, 226.0 * z, h), ui.StyleId.none()) { mut v =>
+        v.row("row", ui.Box { gap: 2.0 * z }) { mut v =>
+            button(mut v, "undo", k, Face { icon: .Some(.Undo), says: "Undo", keys: "Ctrl+Z", off: !e.undo, ..one.clone() }, .Undo)
+            button(mut v, "redo", k, Face { icon: .Some(.Redo), says: "Redo", keys: "Ctrl+Y", off: !e.redo, ..one.clone() }, .Redo)
+            v.stack("gap", ui.Box { w: fixed(10.0 * z), h: fixed(h) }) { mut _ => {} }
+            button(mut v, "left", k, Face { icon: .Some(.TurnLeft), says: "Turn left", ..one.clone() }, .Turn { how: .Left })
+            button(mut v, "right", k, Face { icon: .Some(.TurnRight), says: "Turn right", ..one.clone() }, .Turn { how: .Right })
+            button(mut v, "mirror", k, Face { icon: .Some(.Mirror), says: "Mirror", ..one.clone() }, .Turn { how: .Mirror })
+            button(mut v, "add", k, Face { icon: .Some(.Picture), says: "Put a picture on it", keys: "Ctrl+V", ..one.clone() }, .AddPicture)
+        }
+    }
+    let w = (34.0 * 3.0 + 6.0 * 2.0) * z
+    put(mut v, "result", box(e.w - WINDOW_BUTTONS - w, y, w, h), ui.StyleId.none()) { mut v =>
+        v.row("row", ui.Box { gap: 6.0 * z }) { mut v =>
+            button(mut v, "pin", k, Face { icon: .Some(.Pin), says: "Pin to screen", ..one.clone() }, .Pin)
+            button(mut v, "save", k, Face { kind: .Normal, icon: .Some(.Save), says: "Save as…", keys: "Ctrl+S", ..one.clone() }, .Save)
+            button(mut v, "copy", k, Face { kind: .Primary, icon: .Some(.Copy), says: "Copy", keys: "Ctrl+C", ..one.clone() }, .Copy)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rail
+// ---------------------------------------------------------------------------
+
+/// Where tool `i` is on the rail: two in a row, what belongs together set apart from the rest.
+priv fn tool_place(i: u64) -> (f32, f32) {
+    let row = i / 2
+    let gaps: f32 = if row >= 8 { 3.0 } else if row >= 5 { 2.0 } else if row >= 1 { 1.0 } else { 0.0 }
+    (8.0 + (i % 2).to_f32() * (TOOL_W + 2.0), 8.0 + row.to_f32() * (TOOL_W + 1.0) + gaps * 11.0)
+}
+
+priv fn draw_rail(e: EditView, mut v: ui.View<EditMsg>) {
+    let k = e.k
+    let now: u64 = 0
+    for i in 0..TOOLS.len() { if TOOLS[i] == e.tool { now = i } }
+    // The mark slides to the tool you take.
+    let quick = motion.Spring { duration: 0.16, bounce: 0.0 }
+    let to = tool_place(now)
+    let x = v.spring("x", to.0, motion.Token { enter: quick, exit: quick })
+    let y = v.spring("y", to.1, motion.Token { enter: quick, exit: quick })
+    let z = e.z
+    fill(mut v, box(x * z, y * z, TOOL_W * z, TOOL_W * z), k.inverse, k.round(R_CTRL * z))
+    for i in 0..TOOLS.len() {
+        let t = TOOLS[i]
+        let at = tool_place(i)
+        put(mut v, t.name(), box(at.0 * z, at.1 * z, TOOL_W * z, TOOL_W * z), ui.StyleId.none()) { mut v => tool_button(mut v, k, z, t, t == e.tool) }
+    }
+}
+
+priv fn tool_button(mut v: ui.View<EditMsg>, k: Look, z: f32, t: Tool, on: bool) {
+    let clear = ui.Color.clear()
+    let style = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(if on { clear } else { k.surface_hi }), pressed_bg: .Some(if on { clear } else { k.line_strong }), radius: k.round(R_CTRL * z) })
+    v.row("b", ui.Box { w: fixed(TOOL_W * z), h: fixed(TOOL_W * z), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.Take { tool: t })
+        v.describe_label(t.name())
+        v.describe_radio(on)
+        let id = v.scope_id()
+        let over = v.hover_within(id)
+        if over { tell_tip(k, id, t.name(), t.key()) }
+        glyph(mut v, "i", t.icon(), 20.0 * z, if on { k.on_inverse } else if over { k.text } else { k.dim }, k.square)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The panel
+// ---------------------------------------------------------------------------
+
+/// What a tool without options is for, or what to know about one with some.
+priv fn EditView.advice(e: EditView) -> str {
+    match e.subject {
+        .Select => "Click something you drew to change it, or drag it somewhere else."
+        .Crop => if e.crop is .Some(_) { "Drag again for another part." } else { "Drag over the part to keep." }
+        .Blocks | .Soft => "Good for faces and names. For passwords use Erase: it leaves nothing behind."
+        .Erase => "Covers a part with the colours around it. What was there is gone from the result."
+        .Spot => "Drag over what matters. Everything else goes dark."
+        .Loupe => if e.picked is .Some(_) { "" } else { "Drag over a detail to show it larger beside it." }
+        .Measure => if e.picked is .Some(_) { "" } else { "Drag from one point to another. Shift keeps it straight." }
+        .Picker => "Click a colour in the picture to draw with it."
+        .Read => "Drag over text or a QR code to copy what it says."
+        _ => ""
+    }
+}
+
+/// Draws what the tool in hand or the selected mark has to choose from. Gives where that ends.
+priv fn draw_options(e: EditView, mut v: ui.View<EditMsg>) -> f32 {
+    let k = e.k
+    let t = e.subject
+    let z = e.z
+    let pad = SIDE_PAD * z
+    let wide = SIDE_IN * z
+    let y: f32 = 12.0 * z
+    words(mut v, box(pad, y, wide, 32.0 * z), t.name(), strong(15.5 * z), k.text)
+    if e.picked is .Some(_) {
+        let one = Face { kind: .Quiet, h: 30.0, icon_size: 16.0, on_panel: true, z }
+        put(mut v, "picked", box(pad + wide - 119.0 * z, y + 1.0 * z, 126.0 * z, 30.0 * z), ui.StyleId.none()) { mut v =>
+            v.row("row", ui.Box { gap: 2.0 * z }) { mut v =>
+                button(mut v, "raise", k, Face { icon: .Some(.Up), says: "Bring forward", keys: "Ctrl+]", off: !e.higher, ..one.clone() }, .Raise)
+                button(mut v, "lower", k, Face { icon: .Some(.Down), says: "Send back", keys: "Ctrl+[", off: !e.lower, ..one.clone() }, .Lower)
+                button(mut v, "double", k, Face { icon: .Some(.Copy), says: "Duplicate", keys: "Ctrl+D", ..one.clone() }, .Double)
+                button(mut v, "delete", k, Face { icon: .Some(.Bin), says: "Delete", keys: "Del", ..one.clone() }, .Delete)
+            }
+        }
+    }
+    y += 42.0 * z
+    if t.has_ink() {
+        for i in 0u64..12u64 {
+            put(mut v, INK_NAMES[i], box(pad + (INK_STEP * (i % 6).to_f32() - 8.0) * z, y + 34.0 * (i / 6).to_f32() * z, 36.0 * z, 32.0 * z), ui.StyleId.none()) { mut v => ink_dot(mut v, k, z, i, INKS[i] == e.ink) }
+        }
+        y += 74.0 * z
+        // The colour itself, and its value to type or paste.
+        chip(mut v, "chip", k, box(pad, y, 32.0 * z, 32.0 * z), e.ink, R_CTRL * z)
+        let style = v.style(ui.Style { bg: .Some(k.surface), hover_bg: .Some(k.surface_hi), radius: k.round(R_CTRL * z), pad: ui.Insets.xy(10.0 * z, 0.0), color: .Some(k.text), caret_ink: .Some(k.accent) })
+        let spec = ui.FieldSpec { w: fixed(wide - 80.0 * z), h: fixed(32.0 * z), font: .Some(mono(13.0 * z)), style }
+        put(mut v, "hex", box(pad + 40.0 * z, y, wide - 80.0 * z, 32.0 * z), ui.StyleId.none()) { mut v => v.field("f", "Colour as a number", e.hex, spec) { move t => EditMsg.Hex { text: t } } }
+        put(mut v, "from", box(pad + wide - 32.0 * z, y, 32.0 * z, 32.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { icon: .Some(.Picker), says: "Pick a colour in the picture", keys: "I", h: 32.0, on_panel: true, z }, .Take { tool: .Picker }) }
+        y += 46.0 * z
+    }
+    if t.styles() is .Some(n) {
+        put(mut v, "style", box(pad, y, wide, 30.0 * z), ui.StyleId.none()) { mut v => halves(mut v, k, z, n.0, n.1, e.filled) }
+        y += 44.0 * z
+    }
+    if t.sizes() is .Some(s) {
+        // A detail grows by halves, everything else by whole steps.
+        let steps: f32 = if t == .Loupe { 2.0 } else { 1.0 }
+        let says = if t == .Loupe { "${tenths(e.size)}×" } else { "${std.f32.round(e.size).to_i32()}" }
+        measure(mut v, "size", k, z, y, s.0, says, e.size * steps, s.1 * steps, s.2 * steps) { to, done => EditMsg.Size { to: to / steps, done } }
+        y += 52.0 * z
+    }
+    if t.has_alpha() {
+        let p = std.f32.round(e.alpha.to_f32() / 2.55)
+        measure(mut v, "alpha", k, z, y, if t == .Spot { "Darkness" } else { "Opacity" }, "${p.to_i32()}%", p, 10.0, if t == .Spot { 90.0 } else { 100.0 }) { to, done => EditMsg.Alpha { to, done } }
+        y += 52.0 * z
+    }
+    if t == .Crop && e.crop is .Some(_) {
+        put(mut v, "uncrop", box(pad, y, wide, 32.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { label: "Keep all of it", says: "Remove the crop", keys: "Esc", h: 32.0, w: SIDE_IN, z }, .Uncrop) }
+        y += 44.0 * z
+    }
+    if t.is_low() && e.picked is .None {
+        put(mut v, "hunt", box(pad, y, wide, 32.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { icon: .Some(.EyeOff), label: "Hide private info", says: "Finds and erases emails, card and phone numbers, passwords and keys", keys: "Ctrl+H", off: e.hunting, h: 32.0, w: SIDE_IN, z }, .Hunt) }
+        y += 44.0 * z
+    }
+    let says = if e.hunted.len() > 0 && t.is_low() && e.picked is .None { e.hunted.clone() } else { e.advice() }
+    if says.len() > 0 {
+        let rows: Vec<str> = lines(mut v, says, sans(13.0 * z), wide, 5, false)
+        for i in 0..rows.len() { said_at(mut v, "advice $i", box(pad, y + 19.0 * z * i.to_f32(), wide + 4.0 * z, 19.0 * z), rows[i], sans(13.0 * z), k.dim) }
+        y += (19.0 * rows.len().to_f32() + 10.0) * z
+    }
+    y
+}
+
+/// A name and a value over a slider.
+priv fn measure(mut v: ui.View<EditMsg>, key: str, k: Look, z: f32, y: f32, name: str, says: str, value: f32, lo: f32, hi: f32, send: |f32, bool| -> EditMsg) {
+    let r = box(SIDE_PAD * z, y, SIDE_IN * z, 20.0 * z)
+    said_at(mut v, "$key name", r, name, sans(13.0 * z), k.dim)
+    said_at(mut v, "$key value", r, says, ui.Font.aligned(13.0 * z, ui.FACE_REGULAR, .Right), k.text)
+    put(mut v, key, box(r.x, below(r), r.w, 22.0 * z), ui.StyleId.none()) { mut v => slider(mut v, "s", k, name, value, lo, hi, SIDE_IN, z, send) }
+}
+
+/// Two styles side by side; the mark slides to the one you take.
+priv fn halves(mut v: ui.View<EditMsg>, k: Look, z: f32, one: str, two: str, second: bool) {
+    let half = SIDE_IN / 2.0 * z
+    let quick = motion.Spring { duration: 0.14, bounce: 0.0 }
+    let x = v.spring("x", if second { 1.0 } else { 0.0 }, motion.Token { enter: quick, exit: quick })
+    fill(mut v, box(0.0, 0.0, SIDE_IN * z, 30.0 * z), k.surface, k.round(R_CTRL * z))
+    fill(mut v, box(x * half + 2.0 * z, 2.0 * z, half - 4.0 * z, 26.0 * z), k.inverse, k.round(6.0 * z))
+    for i in 0u64..2u64 {
+        let on = (i == 1) == second
+        let name = if i == 0 { one } else { two }
+        put(mut v, name, box(half * i.to_f32(), 0.0, half, 30.0 * z), ui.StyleId.none()) { mut v =>
+            v.on_click(.Style { filled: i == 1 })
+            v.describe_label(name)
+            v.describe_radio(on)
+            let over = v.hover_within(v.scope_id())
+            words(mut v, box(0.0, 0.0, half, 30.0 * z), name, ui.Font.aligned(12.5 * z, ui.FACE_SEMIBOLD, .Center), if on { k.on_inverse } else if over { k.text } else { k.dim })
+        }
+    }
+}
+
+priv fn ink_dot(mut v: ui.View<EditMsg>, k: Look, z: f32, i: u64, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack("b", ui.Box { w: fixed(36.0 * z), h: fixed(32.0 * z), style }) { mut v =>
+        v.on_click(.Ink { c: INKS[i] })
+        v.describe_label(INK_NAMES[i])
+        v.describe_radio(on)
+        let id = v.scope_id()
+        let over = v.hover_within(id)
+        if over { tell_tip(k, id, INK_NAMES[i], if i < 8 { "${i + 1}" } else { "" }) }
+        let r: f32 = (if on { 8.0 } else { 10.0 }) * z
+        if on { let _ = v.paint_rect(ui.PaintRect { at: box(5.5 * z, 3.5 * z, 25.0 * z, 25.0 * z), fill: ui.Color.clear(), radius: 12.5 * z, border_w: 2.0 * z, border_color: k.text }) }
+        let _ = v.paint_rect(ui.PaintRect { at: box(18.0 * z - r, 16.0 * z - r, r * 2.0, r * 2.0), fill: ink(INKS[i]), radius: r, border_w: 1.0, border_color: if over && !on { k.dim } else { k.line_strong } })
+    }
+}
+
+/// How high the backdrop's part of the panel is.
+priv fn EditView.back_height(e: EditView) -> f32 { (if e.back.kind > 0 { 250.0 } else { 108.0 }) * e.z }
+
+priv fn draw_side(e: EditView, mut v: ui.View<EditMsg>) {
+    let k = e.k
+    let z = e.z
+    let pad = SIDE_PAD * z
+    let wide = SIDE_IN * z
+    let end = draw_options(e, mut v)
+    let tall = e.h - TITLE_H
+    let back = tall - e.back_height()
+    // The layers have what is left between the two.
+    let room = back - end - 40.0 * z
+    if room >= LAYER_H * z {
+        said_at(mut v, "layers name", box(pad, end + 8.0 * z, wide, 24.0 * z), "Layers", strong(13.5 * z), k.text)
+        if e.layers.len() == 0 {
+            said_at(mut v, "layers none", box(pad, end + 34.0 * z, wide, 22.0 * z), "What you draw is listed here.", sans(13.0 * z), k.faint)
+        } else {
+            put(mut v, "layers", box(pad - 10.0 * z, end + 36.0 * z, wide + 20.0 * z, room), ui.StyleId.none()) { mut v =>
+                v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    for n in 0..e.layers.len() {
+                        // The topmost comes first.
+                        let i = e.layers.len() - 1 - n
+                        v.stack_at("one", i, ui.Box { w: .Fill, h: fixed(LAYER_H * z) }) { mut v => draw_layer(mut v, k, z, e.layers[i], i, e.picked == .Some(i)) }
+                    }
+                }
+            }
+        }
+    }
+    draw_back(e, mut v, back)
+}
+
+/// One layer: a click selects it; the eye hides it.
+priv fn draw_layer(mut v: ui.View<EditMsg>, k: Look, z: f32, r: LayerRow, i: u64, on: bool) {
+    let wide = (SIDE_IN + 20.0) * z
+    let tall = LAYER_H * z
+    let over = v.hover_within(v.scope_id())
+    if on || over { fill(mut v, box(0.0, z, wide, tall - 2.0 * z), if on { k.surface_hi } else { k.surface }, k.round(R_CTRL * z)) }
+    let c = if r.hidden { k.faint } else if on || over { k.text } else { k.dim }
+    put(mut v, "pick", box(0.0, 0.0, wide - 34.0 * z, tall), ui.StyleId.none()) { mut v =>
+        v.on_click(.Choose { i })
+        v.describe_label(r.name)
+        v.describe_radio(on)
+        put(mut v, "icon", box(10.0 * z, 8.0 * z, 16.0 * z, 16.0 * z), ui.StyleId.none()) { mut v => glyph(mut v, "g", r.icon, 16.0 * z, c, k.square) }
+        let one: Vec<str> = lines(mut v, r.name, sans(13.0 * z), wide - 70.0 * z, 1, true)
+        if one.len() > 0 { said_at(mut v, "name", box(36.0 * z, 0.0, wide - 70.0 * z, tall), one[0], sans(13.0 * z), c) }
+    }
+    if over || r.hidden {
+        put(mut v, "eye", box(wide - 32.0 * z, 2.0 * z, 28.0 * z, 28.0 * z), ui.StyleId.none()) { mut v =>
+            button(mut v, "b", k, Face { kind: .Quiet, icon: .Some(if r.hidden { .EyeOff } else { .Eye }), says: if r.hidden { "Show it" } else { "Hide it" }, h: 28.0, on_panel: true, z }, .Hide { i })
+        }
+    }
+}
+
+/// Words in a group of their own: what is painted on a group has to come before what is in it.
+priv fn said_at(mut v: ui.View<EditMsg>, key: str, r: ui.Rect, text: str, font: ui.Font, c: ui.Color) {
+    put(mut v, key, r, ui.StyleId.none()) { mut v => words(mut v, box(0.0, 0.0, r.w, r.h), text, font, c) }
+}
+
+/// A small square of a colour.
+priv fn chip(mut v: ui.View<EditMsg>, key: str, k: Look, r: ui.Rect, c: Rgb, radius: f32) {
+    put(mut v, key, r, ui.StyleId.none()) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: box(0.0, 0.0, r.w, r.h), fill: ink(c), radius: k.round(radius), border_w: 1.0, border_color: k.line_strong })
+    }
+}
+
+/// The backdrop: none, a ready-made one or the colour in hand, and how the picture stands on it.
+priv fn draw_back(e: EditView, mut v: ui.View<EditMsg>, top: f32) {
+    let k = e.k
+    let z = e.z
+    let pad = SIDE_PAD * z
+    let wide = SIDE_IN * z
+    // Eight of them, as wide as the panel together.
+    let one = 30.0 * z
+    let tall = 42.0 * z
+    said_at(mut v, "back name", box(pad, top + 8.0 * z, wide, 24.0 * z), "Backdrop", strong(13.5 * z), k.text)
+    let all = backs()
+    for i in 0u64..8u64 {
+        let on = e.back.kind == i
+        let x = pad + i.to_f32() * (wide - one) / 7.0
+        let name = if i == 0 { "None" } else if i == BACK_OWN { "The colour in hand" } else { all[i - 1].name.clone() }
+        let c: (Rgb, Rgb) = if i == 0 { (k.p.surface_hi, k.p.surface_hi) } else if i == BACK_OWN { (if on { e.back.own } else { e.ink }, if on { e.back.own } else { e.ink }) } else { (all[i - 1].a, all[i - 1].b) }
+        put(mut v, name, box(x, top + 40.0 * z, one, tall), ui.StyleId.none()) { mut v =>
+            v.on_click(.Back { kind: i })
+            v.describe_label(name)
+            v.describe_radio(on)
+            let id = v.scope_id()
+            let over = v.hover_within(id)
+            if over { tell_tip(k, id, name, "") }
+            let look = v.style(ui.Style { bg: .Some(ink(c.0)), radius: k.round(6.0 * z), gradient: .Some(ui.Gradient { from: ink(c.0), to: ink(c.1), vertical: true }) })
+            v.stack("look", ui.Box { w: fixed(one), h: fixed(tall), style: look }) { mut _ => {} }
+            if i == 0 { put(mut v, "x", box((one - 16.0 * z) / 2.0, (tall - 16.0 * z) / 2.0, 16.0 * z, 16.0 * z), ui.StyleId.none()) { mut v => glyph(mut v, "g", .Close, 16.0 * z, if on || over { k.text } else { k.dim }, k.square) } }
+            if on { put(mut v, "on", box(4.0 * z, tall + 5.0 * z, one - 8.0 * z, 3.0 * z), ui.StyleId.none()) { mut v => fill(mut v, box(0.0, 0.0, one - 8.0 * z, 3.0 * z), k.text, k.round(1.5 * z)) } }
+        }
+    }
+    if e.back.kind == 0 { return }
+    let y = top + 102.0 * z
+    measure(mut v, "room", k, z, y, "Room", "${e.back.room.to_i32()}%", e.back.room, 0.0, 30.0) { to, done => EditMsg.BackRoom { to, done } }
+    measure(mut v, "round", k, z, y + 50.0 * z, "Corners", "${e.back.round.to_i32()}%", e.back.round, 0.0, 20.0) { to, done => EditMsg.BackRound { to, done } }
+    put(mut v, "shadow", box(pad, y + 102.0 * z, wide, 30.0 * z), ui.StyleId.none()) { mut v =>
+        v.on_click(.BackShadow)
+        v.describe_label("Shadow")
+        v.describe_switch(e.back.shadow)
+        let over = v.hover_within(v.scope_id())
+        words(mut v, box(0.0, 0.0, wide, 30.0 * z), "Shadow", sans(13.0 * z), k.dim)
+        put(mut v, "at", box(wide - 40.0 * z, 4.0 * z, 40.0 * z, 22.0 * z), ui.StyleId.none()) { mut v => switch(mut v, k, z, e.back.shadow, over) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The row under the picture
+// ---------------------------------------------------------------------------
+
+priv fn draw_status(e: EditView, mut v: ui.View<EditMsg>) {
+    let k = e.k
+    let z = e.z
+    let w = e.w - e.rail() - e.side()
+    let tall = e.foot()
+    let small = mono(12.0 * z)
+    words(mut v, box(14.0 * z, 0.0, 200.0 * z, tall), e.dims, small, k.text)
+    let x = v.measure_text(e.dims, small) + 38.0 * z
+    if w > 460.0 * z {
+        if e.where.len() > 0 {
+            if e.under is .Some(c) { chip(mut v, "chip", k, box(x, tall / 2.0 - 6.0 * z, 12.0 * z, 12.0 * z), c, 3.0 * z) }
+            said_at(mut v, "under", box(x + 20.0 * z, 0.0, 300.0 * z, tall), if e.under is .Some(c) { "${hex(c)}   ${e.where}" } else { "          ${e.where}" }, small, k.dim)
+        }
+    }
+    let q = Face { kind: .Quiet, h: 28.0, on_panel: true, icon_size: 14.0, z }
+    let fit = Face { kind: if e.fit { .Normal } else { .Quiet }, label: "Fit", says: "All of it in view", keys: "Ctrl+0", h: 28.0, size: 12.5, on_panel: true, z }
+    let one = Face { label: "1:1", says: "Actual size", keys: "Ctrl+1", size: 12.5, ..q.clone() }
+    let wf = button_width(mut v, fit)
+    let wo = button_width(mut v, one)
+    // From the right; the two at the end keep their places when one is chosen.
+    let at = w - 8.0 * z - wf
+    put(mut v, "fit", box(at, 5.0 * z, wf, 28.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, fit, .Fit) }
+    at -= wo + 2.0 * z
+    put(mut v, "one", box(at, 5.0 * z, wo, 28.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, one, .Actual) }
+    at -= 34.0 * z
+    put(mut v, "closer", box(at, 5.0 * z, 28.0 * z, 28.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { icon: .Some(.Add), says: "Closer", keys: "Ctrl++", ..q.clone() }, .Closer) }
+    at -= 52.0 * z
+    said_at(mut v, "percent", box(at, 0.0, 52.0 * z, tall), "${e.percent}%", ui.Font.aligned(12.5 * z, ui.FACE_REGULAR, .Center), k.text)
+    at -= 28.0 * z
+    put(mut v, "farther", box(at, 5.0 * z, 28.0 * z, 28.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { icon: .Some(.Less), says: "Farther", keys: "Ctrl+-", ..q.clone() }, .Farther) }
+}
+
+/// Closing would lose work: what to do with it.
+priv fn draw_question(e: EditView, mut v: ui.View<EditMsg>) {
+    let k = e.k
+    let dim = v.style(ui.Style { bg: .Some(black_a((k.shade_inside() * 255.0).to_u8())), overlay: true })
+    v.stack("dim", ui.Box { w: .Fill, h: .Fill, style: dim }) { mut v =>
+        v.on_click(.Keep)
+        v.describe_label("Keep editing")
+    }
+    let z = e.z
+    let w = 448.0 * z
+    let h = 158.0 * z
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true, ..panel_style(k, R_PANEL, z) })
+    put(mut v, "question", box(std.f32.round((e.w - w) / 2.0), std.f32.round((e.h - h) / 2.0), w, h), panel) { mut v =>
+        v.describe_dialog()
+        words(mut v, box(24.0 * z, 24.0 * z, 400.0 * z, 24.0 * z), "Close the editor?", strong(19.0 * z), k.text)
+        words(mut v, box(24.0 * z, 57.0 * z, 400.0 * z, 19.0 * z), "What you did here has not been copied or saved.", sans(14.0 * z), k.dim)
+        let keep = Face { kind: .Quiet, label: "Keep editing", on_panel: true, z }
+        let wk = button_width(mut v, keep)
+        put(mut v, "left", box(24.0 * z, 100.0 * z, 300.0 * z, 34.0 * z), ui.StyleId.none()) { mut v =>
+            v.row("row", ui.Box { gap: 8.0 * z }) { mut v =>
+                button(mut v, "copy", k, Face { kind: .Primary, label: "Copy and close", z }, .CopyClose)
+                button(mut v, "discard", k, Face { label: "Discard", on_panel: true, z }, .Discard)
+            }
+        }
+        put(mut v, "right", box(w - 24.0 * z - wk, 100.0 * z, wk, 34.0 * z), ui.StyleId.none()) { mut v => button(mut v, "keep", k, keep, .Keep) }
+    }
+}

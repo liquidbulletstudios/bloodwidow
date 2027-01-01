@@ -1,0 +1,383 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Pictures in memory.
+namespace bloodwidow
+
+/// Rows from the top, four bytes a pixel: blue, green, red and 255 (as Windows has them, so a
+/// capture can go to the clipboard without a detour).
+pub struct Pic { w: u32 = 0, h: u32 = 0, px: Vec<u8> = [] }
+
+pub fn Pic.blank(w: u32, h: u32) -> Pic {
+    Pic { w, h, px: std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+}
+
+pub fn Pic.at(p: Pic, x: u32, y: u32) -> Rgb {
+    let i = (y.to_u64() * p.w.to_u64() + x.to_u64()) * 4
+    rgb(p.px[i + 2], p.px[i + 1], p.px[i])
+}
+
+/// The part of it at `x`, `y`, `w` by `h`; it has to lie inside.
+pub fn Pic.part(p: Pic, x: u32, y: u32, w: u32, h: u32) -> Pic {
+    let line = w.to_u64() * 4
+    let out = std.Vec.zeroed_u8(line * h.to_u64())
+    for row in 0u32..h {
+        out.copy_from_slice(row.to_u64() * line, p.px, ((y + row).to_u64() * p.w.to_u64() + x.to_u64()) * 4, line)
+    }
+    Pic { w, h, px: out }
+}
+
+/// Swaps red and blue: the order the picture files and the library's textures use.
+priv fn swapped(px: [u8]) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(px.len())
+    swap_into(px, mut out)
+    out
+}
+
+@overflow(wrap)
+priv fn swap_into(px: [u8], mut out: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        out[i] = px[i + 2]
+        out[i + 1] = px[i + 1]
+        out[i + 2] = px[i]
+        out[i + 3] = px[i + 3]
+        i += 4
+    }
+}
+
+/// The largest picture that is read: a gigabyte of pixels. The library's own limit (32 million
+/// pixels) is less than one 8K display, or a long page captured while scrolling, and those have
+/// to come back from their PNG.
+priv const MOST_PIXELS: u64 = 256_000_000
+
+/// As a PNG: packed by our own packer (win/png_win.c), in bands on several threads at once.
+pub fn Pic.to_png(p: Pic) -> Vec<u8> needs { Proc } {
+    if p.w == 0 || p.h == 0 || p.px.len() < p.w.to_u64() * p.h.to_u64() * 4 { return [] }
+    let handle: u64 = 0
+    let n = Proc.png(p.px, p.w, p.h, 0, mut handle)
+    if n == 0 { return [] }
+    let out = std.Vec.zeroed_u8(n)
+    Proc.png_take(handle, mut out, n)
+    out
+}
+
+/// A picture file as pixels. PNG and JPEG are read by Blood's own decoders, as they always were.
+/// Anything else is read by Windows (win/wic_win.c): asking the library for "whatever this is"
+/// brings all its decoders into the program, a third of a megabyte.
+pub fn Pic.from_file(bytes: [u8]) -> Option<Pic> needs { Proc } {
+    let caps = image.Caps { max_pixels: MOST_PIXELS }
+    if bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+        let i = try { image.png_decode(bytes, caps, .Libpng)? } catch { _ => return .None }
+        return .Some(Pic { w: i.w, h: i.h, px: swapped(i.pixels) })
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        let i = try { image.jpeg_decode_with(bytes, caps, image.JpegOptions {})? } catch { _ => return .None }
+        return .Some(Pic { w: i.w, h: i.h, px: swapped(i.pixels) })
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let handle = Proc.wic_open(bytes, bytes.len(), mut w, mut h)
+    if handle == 0 { return .None }
+    let n = w.to_u64() * h.to_u64() * 4
+    if w.to_u64() * h.to_u64() > MOST_PIXELS {
+        let none: Vec<u8> = []
+        let _ = Proc.wic_take(handle, mut none, 0)
+        return .None
+    }
+    let px = std.Vec.zeroed_u8(n)
+    if Proc.wic_take(handle, mut px, n) == 0 { return .None }
+    .Some(Pic { w, h, px })
+}
+
+/// Smaller, by averaging: to fit in `w` by `h` and never larger than it is.
+pub fn Pic.within(p: Pic, w: u32, h: u32) -> Pic {
+    if p.w == 0 || p.h == 0 { return Pic {} }
+    let to = size_within(p.w, p.h, w, h)
+    p.shrunk(to.0, to.1)
+}
+
+/// How large a picture of `pw` by `ph` is once it fits in `w` by `h` (never larger than it is).
+pub fn size_within(pw: u32, ph: u32, w: u32, h: u32) -> (u32, u32) {
+    let k = std.f32.min(std.f32.min(w.to_f32() / pw.to_f32(), h.to_f32() / ph.to_f32()), 1.0)
+    (std.num.max<u32>(std.f32.round(pw.to_f32() * k).to_u32(), 1), std.num.max<u32>(std.f32.round(ph.to_f32() * k).to_u32(), 1))
+}
+
+/// The part of it that fits a tile whose shape (width by height) may only be between `least` and
+/// `most`, `h` high: wide pictures lose their sides, tall ones their bottom.
+pub fn Pic.tile(p: Pic, least: f32, most: f32, h: u32) -> Pic {
+    if p.w == 0 || p.h == 0 { return Pic {} }
+    let shape = p.w.to_f32() / p.h.to_f32()
+    let to = std.f32.clamp(shape, least, most)
+    let cw = if shape > to { std.num.max<u32>(std.f32.round(p.h.to_f32() * to).to_u32(), 1) } else { p.w }
+    let ch = if shape < to { std.num.max<u32>(std.f32.round(p.w.to_f32() / to).to_u32(), 1) } else { p.h }
+    let cut = if cw < p.w || ch < p.h { p.part((p.w - cw) / 2, 0, cw, ch) } else { p.clone() }
+    cut.sized(std.num.max<u32>(std.f32.round(h.to_f32() * to).to_u32(), 1), h)
+}
+
+/// This large, cut to that shape: wide pictures lose their sides, tall ones their bottom.
+pub fn Pic.cut_to(p: Pic, w: u32, h: u32) -> Pic {
+    if p.w == 0 || p.h == 0 || w == 0 || h == 0 { return Pic {} }
+    let a = p.w.to_u64() * h.to_u64()
+    let b = p.h.to_u64() * w.to_u64()
+    if a > b {
+        let cw = std.num.max<u32>((b / h.to_u64()).to_u32(), 1)
+        if cw < p.w { return p.part((p.w - cw) / 2, 0, cw, p.h).fitted(w, h) }
+    } else {
+        let ch = std.num.max<u32>((a / w.to_u64()).to_u32(), 1)
+        if ch < p.h { return p.part(0, 0, p.w, ch).fitted(w, h) }
+    }
+    p.fitted(w, h)
+}
+
+/// Exactly this large: smaller by averaging, larger by blending neighbours.
+pub fn Pic.sized(p: Pic, w: u32, h: u32) -> Pic {
+    if w <= p.w && h <= p.h { return p.shrunk(w, h) }
+    let out = Pic.blank(w, h)
+    for y in 0..h {
+        let fy = std.f32.clamp((y.to_f32() + 0.5) * p.h.to_f32() / h.to_f32() - 0.5, 0.0, (p.h - 1).to_f32())
+        let y0 = fy.to_u32()
+        let y1 = std.num.min<u32>(y0 + 1, p.h - 1)
+        for x in 0..w {
+            let fx = std.f32.clamp((x.to_f32() + 0.5) * p.w.to_f32() / w.to_f32() - 0.5, 0.0, (p.w - 1).to_f32())
+            let x0 = fx.to_u32()
+            let x1 = std.num.min<u32>(x0 + 1, p.w - 1)
+            let c = mix(mix(p.at(x0, y0), p.at(x1, y0), fx - x0.to_f32()), mix(p.at(x0, y1), p.at(x1, y1), fx - x0.to_f32()), fy - y0.to_f32())
+            let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            out.px[i] = c.b
+            out.px[i + 1] = c.g
+            out.px[i + 2] = c.r
+            out.px[i + 3] = 255
+        }
+    }
+    out
+}
+
+/// Rounds the corners, for a picture that is drawn pixel for pixel (the library draws pictures
+/// with square ones).
+pub fn Pic.round_off(mut p: Pic, radius: f32) {
+    let n = std.num.min<u32>(std.f32.ceil(radius).to_u32(), std.num.min<u32>(p.w, p.h) / 2)
+    for y in 0..n {
+        for x in 0..n {
+            let dx = radius - x.to_f32() - 0.5
+            let dy = radius - y.to_f32() - 0.5
+            let inside = std.f32.clamp(radius - std.f32.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+            if inside >= 1.0 { continue }
+            for at in [(x, y), (p.w - 1 - x, y), (x, p.h - 1 - y), (p.w - 1 - x, p.h - 1 - y)] {
+                let i = (at.1.to_u64() * p.w.to_u64() + at.0.to_u64()) * 4 + 3
+                p.px[i] = (p.px[i].to_f32() * inside + 0.5).to_u8()
+            }
+        }
+    }
+}
+
+/// Averages the pixels that fall into each new one. A light touch on speed: at most 8 by 8 of
+/// them are looked at.
+@overflow(wrap)
+pub fn Pic.shrunk(p: Pic, w: u32, h: u32) -> Pic {
+    let out = Pic.blank(w, h)
+    let xs: Vec<u64> = []
+    for x in 0..w + 1 { xs.push(x.to_u64() * p.w.to_u64() / w.to_u64()) }
+    for y in 0..h {
+        let y0 = y.to_u64() * p.h.to_u64() / h.to_u64()
+        let y1 = std.num.max<u64>((y.to_u64() + 1) * p.h.to_u64() / h.to_u64(), y0 + 1)
+        let ystep = std.num.max<u64>((y1 - y0) / 8, 1)
+        for x in 0..w {
+            let x0 = xs[x.to_u64()]
+            let x1 = std.num.max<u64>(xs[x.to_u64() + 1], x0 + 1)
+            let xstep = std.num.max<u64>((x1 - x0) / 8, 1)
+            let b: u32 = 0
+            let g: u32 = 0
+            let r: u32 = 0
+            let n: u32 = 0
+            let sy = y0
+            while sy < y1 {
+                let sx = x0
+                while sx < x1 {
+                    let i = (sy * p.w.to_u64() + sx) * 4
+                    b += p.px[i].to_u32()
+                    g += p.px[i + 1].to_u32()
+                    r += p.px[i + 2].to_u32()
+                    n += 1
+                    sx += xstep
+                }
+                sy += ystep
+            }
+            let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            out.px[o] = ((b + n / 2) / n).to_u8()
+            out.px[o + 1] = ((g + n / 2) / n).to_u8()
+            out.px[o + 2] = ((r + n / 2) / n).to_u8()
+            out.px[o + 3] = 255
+        }
+    }
+    out
+}
+
+/// Smaller with every pixel counted for exactly as much of it as falls into the new one: slower
+/// than `shrunk` and sharper, for pictures that are looked at.
+@overflow(wrap)
+pub fn Pic.fitted(p: Pic, w: u32, h: u32) -> Pic {
+    if w == p.w && h == p.h { return p.clone() }
+    if w > p.w || h > p.h { return p.sized(w, h) }
+    let out = Pic.blank(w, h)
+    let xs = shares(p.w, w)
+    let ys = shares(p.h, h)
+    let line = p.w.to_u64() * 4
+    let sums: Vec<u32> = std.Vec.filled(line, 0u32)
+    for y in 0..h.to_u64() {
+        // Lines are added up first, then their pixels.
+        for i in 0..line { sums[i] = 0 }
+        for n in ys.from[y]..ys.from[y + 1] {
+            let share = ys.share[n]
+            let at = (ys.first[y] + (n - ys.from[y])) * line
+            let row = p.px[at..at + line]
+            for i in 0..line { sums[i] += row[i].to_u32() * share }
+        }
+        for x in 0..w.to_u64() {
+            let b: u32 = 0
+            let g: u32 = 0
+            let r: u32 = 0
+            for n in xs.from[x]..xs.from[x + 1] {
+                let share = xs.share[n]
+                let i = (xs.first[x] + (n - xs.from[x])) * 4
+                b += (sums[i] >> 4) * share
+                g += (sums[i + 1] >> 4) * share
+                r += (sums[i + 2] >> 4) * share
+            }
+            let o = (y * w.to_u64() + x) * 4
+            out.px[o] = ((b + 524_288) >> 20).to_u8()
+            out.px[o + 1] = ((g + 524_288) >> 20).to_u8()
+            out.px[o + 2] = ((r + 524_288) >> 20).to_u8()
+            out.px[o + 3] = 255
+        }
+    }
+    out
+}
+
+/// For each of `to` new pixels the first of the `from` old ones that falls into it, and how much
+/// of it each of them is (4096 is all of it): those for pixel n are `share[from[n]..from[n + 1]]`.
+priv struct Shares { first: Vec<u64>, from: Vec<u64>, share: Vec<u32> }
+
+priv fn shares(from: u32, to: u32) -> Shares {
+    let s = Shares { first: [], from: [0u64], share: [] }
+    let a = from.to_u64()
+    let b = to.to_u64()
+    for n in 0..b {
+        // In parts of an old pixel: there are `b` in each, and `a` in a new one.
+        let lo = n * a
+        let hi = lo + a
+        let i = lo / b
+        s.first.push(i)
+        let left: u32 = 4096
+        while i * b < hi {
+            let part = std.num.min<u64>(hi, (i + 1) * b) - std.num.max<u64>(lo, i * b)
+            let last = (i + 1) * b >= hi
+            let share = if last { left } else { (part * 4096 / a).to_u32() }
+            s.share.push(share)
+            left -= share
+            i += 1
+        }
+        s.from.push(s.share.len())
+    }
+    s
+}
+
+/// Like `shrunk`, for pictures that may be see-through.
+pub fn Pic.sized_clear(p: Pic, w: u32, h: u32) -> Pic {
+    let out = p.shrunk(w, h)
+    let solid = true
+    let i: u64 = 3
+    while i < p.px.len() {
+        if p.px[i] != 255 { solid = false; break }
+        i += 4
+    }
+    if solid { return out }
+    for y in 0..h {
+        for x in 0..w {
+            let from = (y.to_u64() * p.h.to_u64() / h.to_u64() * p.w.to_u64() + x.to_u64() * p.w.to_u64() / w.to_u64()) * 4
+            out.px[(y.to_u64() * w.to_u64() + x.to_u64()) * 4 + 3] = p.px[from + 3]
+        }
+    }
+    out
+}
+
+/// A made-up picture for tests: every pixel says where it is.
+priv fn sample_pic(w: u32, h: u32) -> Pic {
+    let p = Pic.blank(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            p.px[i] = (x & 255).to_u8()
+            p.px[i + 1] = (y & 255).to_u8()
+            p.px[i + 2] = ((x / 7 + y / 5) & 255).to_u8()
+            p.px[i + 3] = 255
+        }
+    }
+    p
+}
+
+test "a picture survives as a PNG" {
+    let p = sample_pic(97, 41)
+    provide { Proc } {
+        let back = Pic.from_file(p.to_png()) ?? Pic {}
+        assert back.w == 97 && back.h == 41 && back.px == p.px
+        // Large enough for several bands, and with see-through pixels.
+        let q = sample_pic(1500, 700)
+        q.px[3] = 40
+        let again = Pic.from_file(q.to_png()) ?? Pic {}
+        assert again.w == 1500 && again.h == 700 && again.px == q.px
+        // The small copy made from where the pixels lie is the one `shrunk` makes.
+        let small = Pic.blank(48, 22)
+        Proc.shrink_at(Proc.where_is(q.px), q.w, q.h, mut small.px, 48, 22)
+        assert small.px == q.shrunk(48, 22).px
+    }
+    provide { Proc } { assert Pic.from_file([1, 2, 3]) is .None }
+}
+
+test "a bitmap and a JPEG come back as pictures" {
+    let p = sample_pic(61, 33)
+    provide { Proc } {
+        let bmp = try { image.bmp_encode(image.Image { w: p.w, h: p.h, pixels: swapped(p.px) })? } catch { _ => [] }
+        let back = Pic.from_file(bmp) ?? Pic {}
+        assert back.w == 61 && back.h == 33 && back.px == p.px
+        let jpg = try { image.jpeg_encode(image.Image { w: p.w, h: p.h, pixels: swapped(p.px) }, 92)? } catch { _ => [] }
+        let lossy = Pic.from_file(jpg) ?? Pic {}
+        assert lossy.w == 61 && lossy.h == 33 && lossy.px.len() == p.px.len()
+    }
+}
+
+test "tiles keep to their shapes and lose their corners" {
+    let wide_one = sample_pic(400, 100).tile(0.8, 1.7, 64)
+    assert wide_one.w == 109 && wide_one.h == 64
+    let tall = sample_pic(50, 400).tile(0.8, 1.7, 64)
+    assert tall.w == 51 && tall.h == 64 && tall.at(0, 0) == rgb(0, 0, 0)
+    let p = sample_pic(40, 30)
+    p.round_off(8.0)
+    assert p.px[3] == 0 && p.px[(15 * 40 + 20) * 4 + 3] == 255 && p.px[39 * 4 + 3] == 0 && p.px[(29 * 40) * 4 + 3] == 0
+    let big = sample_pic(10, 10).sized(40, 40)
+    assert big.w == 40 && big.at(39, 39) == sample_pic(10, 10).at(9, 9)
+}
+
+test "parts and small versions keep their place" {
+    let p = sample_pic(100, 60)
+    let q = p.part(10, 20, 30, 15)
+    assert q.w == 30 && q.h == 15 && q.at(0, 0) == p.at(10, 20) && q.at(29, 14) == p.at(39, 34)
+    let s = p.within(50, 50)
+    assert s.w == 50 && s.h == 30
+    assert p.within(400, 400).px == p.px
+}
+
+test "pictures get smaller without a trace" {
+    let p = sample_pic(97, 61)
+    for z in [(97u32, 61u32), (96, 60), (50, 31), (33, 20), (7, 5), (1, 1)] {
+        let q = p.fitted(z.0, z.1)
+        assert q.w == z.0 && q.h == z.1 && q.px.len() == z.0.to_u64() * z.1.to_u64() * 4
+    }
+    let even = Pic.blank(90, 60)
+    even.dab(0, 0, 90, 60, rgb(200, 77, 3))
+    even.dab(45, 0, 45, 60, rgb(0, 0, 0))
+    let q = even.fitted(40, 26)
+    assert q.at(0, 0) == rgb(200, 77, 3) && q.at(19, 25) == rgb(200, 77, 3) && q.at(20, 3) == rgb(0, 0, 0) && q.at(39, 25) == rgb(0, 0, 0)
+    // Half of each.
+    let half = even.fitted(3, 1).at(1, 0)
+    assert half.r >= 99 && half.r <= 101
+}

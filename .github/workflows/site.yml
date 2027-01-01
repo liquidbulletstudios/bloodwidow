@@ -1,0 +1,104 @@
+# Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+# Source available, not open source: LICENSE.txt in the project root says what is allowed.
+#
+# Puts a release on the website. When a release is published here, however it was made
+# (by the studio's release script, or "Draft a new release" on GitHub), its BloodWidowSetup.exe is copied to the
+# website's repository together with its version, size and SHA-256 and this version's
+# LICENSE.txt. That push deploys the site.
+#
+# It only does that when this repository has the secret SITE_PUSH_TOKEN: a fine-grained personal
+# access token of the person the website deploys for (the site's DEPLOY_USER), limited to the
+# repository liquidbulletstudios/liquidbullet-site with "Contents: Read and write". Without the
+# secret a run says so in a note and ends; the studio's release script then remains the way to
+# the website.
+#
+# Only the newest full release goes to the site: drafts, pre-releases and older ones do not.
+# It can also be run by hand: Actions > "Release to the website" > Run workflow.
+
+name: Release to the website
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag, such as v0.2.1"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+jobs:
+  site:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      HAS_TOKEN: ${{ secrets.SITE_PUSH_TOKEN != '' }}
+      SITE: liquidbulletstudios/liquidbullet-site
+    steps:
+      - name: Is this the newest release?
+        id: newest
+        shell: pwsh
+        run: |
+          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
+          if ($latest -eq $env:TAG) {
+            "go=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "::notice::$env:TAG is not the newest full release (that is '$latest'), so the website was left alone."
+            "go=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: No token for the website
+        if: steps.newest.outputs.go == 'true' && env.HAS_TOKEN != 'true'
+        shell: pwsh
+        run: |
+          Write-Host "::notice::This repository has no secret SITE_PUSH_TOKEN, so this run left the website alone. The studio's release script puts a release on the website from the PC it runs on."
+
+      - name: Get this version's licence
+        if: steps.newest.outputs.go == 'true' && env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          path: app
+          sparse-checkout: LICENSE.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Get the website
+        if: steps.newest.outputs.go == 'true' && env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SITE }}
+          token: ${{ secrets.SITE_PUSH_TOKEN }}
+          path: site
+
+      - name: Put the installer on the website
+        if: steps.newest.outputs.go == 'true' && env.HAS_TOKEN == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern BloodWidowSetup.exe --dir installer
+          if ($LASTEXITCODE) { throw "The release $env:TAG has no BloodWidowSetup.exe." }
+          $setup = (Resolve-Path installer\BloodWidowSetup.exe).Path
+          $built = ((Get-Item $setup).VersionInfo.FileVersion -split '\.' | Select-Object -First 3) -join '.'
+          if ("v$built" -ne $env:TAG) { throw "The installer is version $built, the release is $env:TAG." }
+
+          & .\site\update-bloodwidow.ps1 -Installer $setup
+          Copy-Item app\LICENSE.txt site\liquidbullet\downloads\BloodWidow-LICENSE.txt -Force
+
+          git -C site add liquidbullet/bloodwidow.html liquidbullet/downloads/BloodWidowSetup.exe liquidbullet/downloads/BloodWidow-LICENSE.txt
+          git -C site diff --cached --quiet
+          if (-not $LASTEXITCODE) { Write-Host "::notice::The website had $env:TAG already."; exit 0 }
+          git -C site config user.name "$env:GITHUB_ACTOR"
+          git -C site config user.email "$env:GITHUB_ACTOR@users.noreply.github.com"
+          git -C site commit -q -m "Blood Widow ${built}: installer, version and hash"
+          if ($LASTEXITCODE) { throw 'The commit failed.' }
+          git -C site push origin HEAD
+          if ($LASTEXITCODE) { throw 'The push to the website failed.' }
+          Write-Host "::notice::$env:TAG is on its way to the website."

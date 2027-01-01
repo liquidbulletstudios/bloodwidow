@@ -1,0 +1,104 @@
+BLOOD WIDOW LICENSE
+Version 1.0, January 2027
+Copyright (c) 2026-2027 LIQUIDBULLET Studios LLC. All rights reserved.
+
+Blood Widow is freeware whose source code is open to read. It is "source
+available", not open source. This license covers the Blood Widow program and
+its source code as published by LIQUIDBULLET Studios LLC ("LIQUIDBULLET
+Studios"), together the "Software".
+
+In this license, an "official release" is an installer or program file of
+Blood Widow that LIQUIDBULLET Studios published, and the "Source" is the
+source code and the other files of the Blood Widow repository.
+
+1. Using the program
+   You may download, install and use the official releases free of charge, on
+   any number of devices, for any lawful purpose: personal, educational,
+   commercial or within an organization. Screenshots, videos and other files
+   you make with the Software belong to you; LIQUIDBULLET Studios claims no
+   rights in them.
+
+2. Sharing the official releases
+   You may share unmodified copies of the official releases, free of charge,
+   provided this license is included and the Software is not presented as
+   anyone else's work. You may not sell them or bundle them with malware,
+   adware or other unwanted software.
+
+3. The Source: what you may do
+   a. You may read and study the Source.
+   b. You may build the Source, and change it, for your own use: your own or,
+      within an organization, that organization's. What you build or change
+      this way is not passed on to anyone else.
+   c. You may change the Source in order to offer your changes to
+      LIQUIDBULLET Studios (section 5). For that purpose you may keep a copy
+      (a "fork") on the service that hosts the official repository, as that
+      service's terms provide.
+   d. You may quote short parts of the Source to discuss, teach or report a
+      problem.
+
+4. The Source: what you may not do
+   Except as sections 2 and 3 allow, or where applicable law expressly allows
+   it, you may not:
+   a. distribute, publish, sublicense or sell the Source, in whole or in
+      part, changed or unchanged;
+   b. distribute, publish or sell a program built from the Source, changed or
+      unchanged, or any other work based on the Software;
+   c. use parts of the Source in software that is passed on to others;
+   d. release the Software, or anything based on it, under another name or
+      as your own work;
+   e. remove or alter the copyright, license or credit notices of the
+      Software.
+
+5. Contributions
+   Changes you offer to LIQUIDBULLET Studios, for example as a pull request,
+   you offer voluntarily. You keep your copyright in them. You grant
+   LIQUIDBULLET Studios a perpetual, worldwide, non-exclusive, royalty-free,
+   irrevocable license to use, copy, change, publish, distribute and
+   sublicense them, as part of the Software or otherwise, under this license
+   or any other. You confirm that you have the right to grant this: that the
+   change is your own work, or that whoever holds the rights in it agreed.
+   LIQUIDBULLET Studios does not have to accept or use a contribution.
+
+6. Names and logos
+   This license grants no rights in the names "Blood Widow", "LIQUIDBULLET"
+   and "LIQUIDBULLET Studios" or in their logos, the program's icon included,
+   except to say truthfully what the Software is and where it comes from.
+
+7. Ownership
+   LIQUIDBULLET Studios keeps all rights, title and interest in the Software.
+   No rights are granted except those stated in this license.
+
+8. Lawful use
+   You may not use the Software to break the law, including to infringe the
+   rights or privacy of others.
+
+9. No warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+
+10. Limitation of liability
+   IN NO EVENT SHALL LIQUIDBULLET STUDIOS LLC BE LIABLE FOR ANY CLAIM, DAMAGES
+   OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+   ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OF OR
+   OTHER DEALINGS IN THE SOFTWARE.
+
+11. Termination
+   This license ends automatically if you break its terms. You must then stop
+   using the Software and delete your copies, the Source included.
+
+-------------------------------------------------------------------------------
+PARTS MADE BY OTHERS
+
+The Software includes parts made by others, used under their own licenses,
+which continue to apply to those parts:
+
+- JetBrains Mono font, Copyright 2020 The JetBrains Mono Project Authors,
+  licensed under the SIL Open Font License 1.1 (see fonts/OFL.txt).
+- The runtime, standard library and UI library of the Blood language,
+  Copyright (c) 2026 Anomaly, licensed under the MIT License.
+- The capture sound, from Bloodshot, Copyright (c) 2026 eduardozf, licensed
+  under the MIT License.
+
+THIRD-PARTY-LICENSES.txt, installed with the program, has their full texts;
+THIRD-PARTY-NOTICES.md in the repository says where each part is.

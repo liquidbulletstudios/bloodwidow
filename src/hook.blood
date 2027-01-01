@@ -1,0 +1,481 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Shortcuts Windows keeps for itself, Win+Shift+S above all. They can't be registered; only a
+/// hook that sees every key first gets them. It runs in a small copy of the program
+/// (`--keyhook`): Windows leaves a program's own hook out while one of its windows has the
+/// keyboard. The copy exists only while a shortcut needs it or a new one is being recorded, it
+/// keeps nothing of what it sees, and it ends with the program.
+namespace bloodwidow
+
+/// A shortcut the helper listens for; `id` is its number, as with those Windows took.
+@derive(Copy, Eq)
+pub struct Bind { id: u32 = 0, key: Hotkey = Hotkey {} }
+
+/// What the helper has to know from one key to the next.
+pub struct Keeper {
+    host: u64 = 0
+    binds: Vec<Bind> = []
+    /// The next combination is told instead of carried out.
+    recording: bool = false
+    /// Never makes up a key, and takes made-up ones by message.
+    trial: bool = false
+    /// The key that was taken on its way down; its way up is taken as well.
+    held: u32 = 0
+    /// The key that went down last, when, and whether it has come up since.
+    last: u32 = 0
+    last_at: u32 = 0
+    up: bool = true
+    /// Windows repeats a key that is held within this many milliseconds.
+    repeat: u32 = 620
+    /// The keys that come before one of the shortcuts are held, and the program has been told.
+    soon: bool = false
+    /// The program gave all its memory back and wants to hear of the next key, whichever it is:
+    /// somebody is at the keyboard again, and a shortcut may follow.
+    asleep: bool = false
+}
+
+/// What becomes of a key.
+@derive(Copy, Eq)
+pub struct Verdict {
+    /// Nobody else gets it.
+    take: bool = false
+    /// It carries out shortcut number `id`, 0 for none.
+    id: u32 = 0
+    /// It is the one being recorded: this combination, or none after Esc.
+    told: bool = false
+    key: Hotkey = Hotkey {}
+    /// The keys before a shortcut are down, all but its last: it will probably follow in a
+    /// moment, and the program can get ready for it.
+    soon: bool = false
+    /// The first key since the program fell asleep, and not one that wakes it anyway.
+    wake: bool = false
+}
+
+/// Whether a key can stand for a shortcut: what is needed for typing has to come with Ctrl, Alt
+/// or the Windows key, or it could not be typed any more.
+pub fn Hotkey.fits(k: Hotkey) -> bool {
+    if key_name(k.vk).len() == 0 { return false }
+    if k.ctrl || k.alt || k.win { return true }
+    (k.vk >= 0x70 && k.vk <= 0x87) || k.vk == 0x2C || k.vk == 0x13 || k.vk == 0x91
+}
+
+/// A combination as one number, for a message from one program to the other; 0 is none.
+priv fn Hotkey.packed(k: Hotkey) -> u64 {
+    let n = k.vk.to_u64()
+    if k.ctrl { n |= 0x10000 }
+    if k.alt { n |= 0x20000 }
+    if k.shift { n |= 0x40000 }
+    if k.win { n |= 0x80000 }
+    n
+}
+
+priv fn unpacked(n: u64) -> Option<Hotkey> {
+    if n & 0xffff == 0 { return .None }
+    .Some(Hotkey { ctrl: n & 0x10000 != 0, alt: n & 0x20000 != 0, shift: n & 0x40000 != 0, win: n & 0x80000 != 0, vk: (n & 0xffff).to_u32() })
+}
+
+priv fn is_modifier(vk: u32) -> bool { (vk >= 0x10 && vk <= 0x12) || (vk >= 0xA0 && vk <= 0xA5) || vk == 0x5B || vk == 0x5C }
+
+/// Decides about a key that goes down or up at `at` milliseconds while `with` is held.
+pub fn Keeper.key(mut k: Keeper, vk: u32, down: bool, at: u32, with: Hotkey) -> Verdict {
+    if is_modifier(vk) {
+        if !down {
+            k.soon = false
+            return Verdict {}
+        }
+        if k.soon || k.recording { return Verdict {} }
+        // Only with the Windows key among them: Ctrl, Alt and Shift are held all day for other
+        // things, and the program would get ready for nothing.
+        let held = with_key(with, vk)
+        if !held.win { return Verdict {} }
+        for b in k.binds {
+            if b.key.win && b.key.ctrl == held.ctrl && b.key.alt == held.alt && b.key.shift == held.shift {
+                k.soon = true
+                return Verdict { soon: true }
+            }
+        }
+        return Verdict {}
+    }
+    // Windows repeats only the key that went down last, and only until it comes up. That can go
+    // missing, so a gap longer than Windows waits before repeating counts as a new press too.
+    let again = down && !k.up && k.last == vk && since_ms(k.last_at, at) < k.repeat
+    if down {
+        k.last = vk
+        k.last_at = at
+        k.up = false
+    } else if k.last == vk {
+        k.up = true
+    }
+    if !down {
+        if k.held != vk || vk == 0 { return Verdict {} }
+        k.held = 0
+        return Verdict { take: true }
+    }
+    // Pressed anew: the release that was waited for went elsewhere.
+    if !again && k.held == vk { k.held = 0 }
+    let key = Hotkey { vk, ..with }
+    if k.recording {
+        if vk == 0x1B {
+            k.recording = false
+            k.held = vk
+            return Verdict { take: true, told: true }
+        }
+        // The window that records says what is wrong with others.
+        if !key.fits() { return Verdict {} }
+        k.recording = false
+        k.held = vk
+        return Verdict { take: true, told: true, key }
+    }
+    for b in k.binds {
+        if b.key == key {
+            k.held = vk
+            return Verdict { take: true, id: if again { 0 } else { b.id } }
+        }
+    }
+    Verdict {}
+}
+
+/// The program fell asleep.
+pub fn Keeper.sleep(mut k: Keeper) -> bool {
+    k.asleep = !k.recording
+    k.asleep
+}
+
+/// What becomes of a key, and whether the sleeping program is to hear of it. It is told once,
+/// and nothing of which key it was.
+pub fn Keeper.take(mut k: Keeper, vk: u32, down: bool, at: u32, with: Hotkey) -> Verdict {
+    let v = k.key(vk, down, at, with)
+    if !down || !k.asleep { return v }
+    k.asleep = false
+    Verdict { wake: v.id == 0 && !v.soon && !v.told, ..v }
+}
+
+/// What is held once `vk` has gone down as well (`with` is from before it did).
+priv fn with_key(with: Hotkey, vk: u32) -> Hotkey {
+    Hotkey {
+        ctrl: with.ctrl || vk == 0x11 || vk == 0xA2 || vk == 0xA3
+        alt: with.alt || vk == 0x12 || vk == 0xA4 || vk == 0xA5
+        shift: with.shift || vk == 0x10 || vk == 0xA0 || vk == 0xA1
+        win: with.win || vk == 0x5B || vk == 0x5C
+    }
+}
+
+/// Windows' clock starts over every 49 days.
+@overflow(wrap)
+priv fn since_ms(from: u32, to: u32) -> u32 { to - from }
+
+// ---------------------------------------------------------------------------
+// The helper itself
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct KeyData { vk: u32 = 0, scan: u32 = 0, flags: u32 = 0, time: u32 = 0, extra: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Msg { hwnd: u64 = 0, message: u32 = 0, wp: u64 = 0, lp: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, more: u32 = 0 }
+
+/// A hook is called without a word about whose it is. Blood has no variables outside of
+/// functions, so the box with the keeper is found through this slot of Windows' thread memory.
+priv const SLOT: u32 = 700
+
+/// A made-up key for tests: the key code, with 0x10000 for up and the modifiers above that.
+priv const WM_PRETEND: u32 = 0x8005
+/// The program says that it has given its memory back.
+priv const WM_ASLEEP: u32 = 0x8006
+
+@c_fn("bloodwidow_key_hook")
+pub fn key_hook(code: i32, wp: u64, lp: i64) -> i64 needs { Win, Proc } {
+    if code == 0 {
+        let d = KeyData {}
+        let _ = Proc.copy_key(mut d, lp.to_u64(), 24)
+        // Keys that programs make up are left alone.
+        if d.flags & 0x10 == 0 {
+            let with = Hotkey { ctrl: is_down(0x11), alt: is_down(0x12), shift: is_down(0x10), win: is_down(0x5B) || is_down(0x5C) }
+            if judge(Proc.slot(SLOT), d.vk, wp == 0x0100 || wp == 0x0104, d.time, with) { return 1 }
+        }
+    }
+    Proc.next_hook(0, code, wp, lp)
+}
+
+priv fn is_down(vk: i32) -> bool needs { Win } { Win.key_state(vk) < 0 }
+
+/// Carries out what the keeper says about a key. True when nobody else is to get it.
+priv fn judge(raw: u64, vk: u32, down: bool, at: u32, with: Hotkey) -> bool needs { Win } {
+    let r = std.hot.try_with_box_mut<Keeper, (Verdict, u64, bool)>(raw, { mut k => (k.take(vk, down, at, with), k.host, k.trial) }) ?? (Verdict {}, 0, true)
+    let v = r.0
+    if v.id != 0 {
+        // The program may bring its window to the front.
+        let _ = Win.allow_foreground(0xFFFFFFFF)
+        let _ = Win.post(r.1, WM_HELPER_HOTKEY, v.id.to_u64(), std.perf.now_ns().to_i64())
+    }
+    if v.soon { let _ = Win.post(r.1, WM_HELPER_SOON, 0, 0) }
+    if v.wake { let _ = Win.post(r.1, WM_HELPER_WAKE, 0, 0) }
+    if v.told { let _ = Win.post(r.1, WM_RECORDED, v.key.packed(), 0) }
+    // An unused key in between, or letting go of the Windows key would open Start.
+    if v.take && down && with.win && !r.2 {
+        Win.tap(0xE8, 0, 0, 0)
+        Win.tap(0xE8, 0, 2, 0)
+    }
+    v.take
+}
+
+/// Takes slot number `SLOT` of the thread memory: Windows hands them out in order, so the ones
+/// before it are taken too and given back.
+priv fn take_slot() -> bool needs { Win } {
+    let early: Vec<u32> = []
+    let ok = false
+    for _ in 0u32..1088u32 {
+        let i = Win.slot_new()
+        if i == 0xFFFFFFFF { break }
+        if i == SLOT {
+            ok = true
+            break
+        }
+        early.push(i)
+    }
+    for i in early { let _ = Win.slot_free(i) }
+    ok
+}
+
+/// Runs the helper for the program with hidden window `host`. `orders` is "record", or what it
+/// has to listen for: "1=Win+Shift+S,2=…".
+priv fn keep_keys(host: u64, orders: str) -> u8 needs { Win, Proc, std.sys.Env } {
+    let pid: u32 = 0
+    let _ = Win.window_pid(host, mut pid)
+    let program = if pid == 0 { 0u64 } else { Win.open_process(0x00100000, 0, pid) }
+    if program == 0 { return 1 }
+    let trial = std.sys.Env.var_non_empty("BLOODWIDOW_TRIAL") is .Some(_)
+    // A test copy may only listen where nobody types.
+    if trial && gets_input() { return 1 }
+    // Every key in Windows waits for this one's answer: it comes before anything else, and its
+    // memory stays where it is.
+    let _ = Win.priority(Win.me(), 0x80)
+    let _ = Win.thread_priority(Win.this_thread(), 15)
+    let _ = Win.trim(Win.me(), 0x400000, 0x4000000, 1)
+    let level: i32 = 1
+    let _ = Win.setting(0x16, 0, mut level, 0)
+    let k = Keeper { host, recording: orders == "record", trial, repeat: (std.num.clamp<i32>(level, 0, 3) + 1).to_u32() * 250 + 120 }
+    if !k.recording { k.binds = binds_of(orders) }
+    if !take_slot() { return 1 }
+    let once = k.recording
+    let raw = std.hot.box_new<Keeper>(move k)
+    let _ = Win.slot_set(SLOT, raw)
+    let hook = Win.set_hook(13, Proc.key_hook(), Win.module(0), 0)
+    if hook == 0 { return 1 }
+    let m = Msg {}
+    loop {
+        // Windows drops a hook that once was too slow without saying so, and one put in later is
+        // asked first: it is put in anew whenever nothing has happened for a while.
+        let r = Win.wait_any(1, [program], 3000, 0x04FF, 4)
+        if r == 0 || r == 0xFFFFFFFF { break }
+        if r == 258 {
+            let fresh = Win.set_hook(13, Proc.key_hook(), Win.module(0), 0)
+            if fresh != 0 {
+                let _ = Win.unhook(hook)
+                hook = fresh
+            }
+        }
+        let over = false
+        while Win.next_message(mut m, 0, 0, 0, 1) != 0 {
+            if m.message == 0x0012 { over = true }
+            if m.message == WM_ASLEEP { let _ = std.hot.try_with_box_mut<Keeper, bool>(raw, { mut k => k.sleep() }) }
+            if m.message == WM_PRETEND && trial {
+                let with = Hotkey { ctrl: m.wp & 0x100000 != 0, alt: m.wp & 0x200000 != 0, shift: m.wp & 0x400000 != 0, win: m.wp & 0x800000 != 0 }
+                let _ = judge(raw, (m.wp & 0xffff).to_u32(), m.wp & 0x10000 == 0, m.time, with)
+            }
+        }
+        if over { break }
+        // It recorded what it was there for, and that key has been let go.
+        if once && (std.hot.try_with_box_mut<Keeper, bool>(raw, { mut k => !k.recording && k.held == 0 }) ?? true) { break }
+    }
+    let _ = Win.unhook(hook)
+    let _ = std.hot.try_box_drop<Keeper>(raw)
+    0
+}
+
+/// Whether this program's desktop is the one the user is at.
+priv fn gets_input() -> bool needs { Win } {
+    let on: [u16; 2] = [0u16; 2]
+    let n: u32 = 0
+    // Not knowing counts as yes.
+    Win.object_info(Win.desktop_of(Win.thread()), 6, mut on, 4, mut n) == 0 || on[0] != 0
+}
+
+priv fn binds_of(orders: str) -> Vec<Bind> {
+    let out: Vec<Bind> = []
+    for part in std.text.split(orders, ",") {
+        let at = std.text.find(part, "=") ?? 0
+        if at == 0 { continue }
+        let id = std.num.parse_u64_radix(part[0..at], 10) ?? 0
+        if Hotkey.parse(part[at + 1..part.len()]) is .Some(key) { if id != 0 { out.push(Bind { id: id.to_u32(), key }) } }
+    }
+    out
+}
+
+priv fn orders_of(list: [Bind]) -> str {
+    let s = ""
+    for b in list { s.push("${if s.len() > 0 { "," } else { "" }}${b.id}=${b.key.text()}") }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// The program's side
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct StartInfo {
+    size: u32 = 104, reserved: u64 = 0, desktop: u64 = 0, title: u64 = 0, x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0, chars_w: u32 = 0, chars_h: u32 = 0
+    fill: u32 = 0, flags: u32 = 0, show: u16 = 0, more: u16 = 0, more_at: u64 = 0, input: u64 = 0, output: u64 = 0, errors: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Started { process: u64 = 0, main: u64 = 0, pid: u32 = 0, thread: u32 = 0 }
+
+/// The helper as the program holds on to it.
+pub struct Helper {
+    process: u64 = 0
+    thread: u32 = 0
+    /// What it was told to do, "" for nothing.
+    orders: str = ""
+    /// It stopped by itself; it is started again then.
+    again_at: u64 = 0
+}
+
+/// Has the helper do this and nothing else; "" sends it away. False when it can't be started.
+pub fn Helper.tell(mut h: Helper, host: u64, orders: str) -> bool needs { Win } {
+    if h.orders == orders && (h.process != 0 || orders == "") { return true }
+    h.stop()
+    h.orders = orders.clone()
+    if orders == "" { return true }
+    h.start(host)
+}
+
+priv fn Helper.start(mut h: Helper, host: u64) -> bool needs { Win } {
+    let line = wide("\"${exe_path()}\" --keyhook $host ${h.orders}")
+    let info = StartInfo {}
+    let got = Started {}
+    // No window, not even for a console.
+    if Win.new_process(0, mut line, 0, 0, 0, 0x08000000, 0, 0, info, mut got) == 0 { return false }
+    let _ = Win.close_handle(got.main)
+    h.process = got.process
+    h.thread = got.thread
+    h.again_at = 0
+    true
+}
+
+/// Tells the helper that the program has given its memory back: the next key wakes it.
+pub fn Helper.sleeps(h: Helper) needs { Win } {
+    if h.process != 0 && h.orders != "record" { let _ = Win.post_thread(h.thread, WM_ASLEEP, 0, 0) }
+}
+
+pub fn Helper.stop(mut h: Helper) needs { Win } {
+    h.again_at = 0
+    h.orders = ""
+    if h.process == 0 { return }
+    // One that has only just begun can't be spoken to yet.
+    if Win.post_thread(h.thread, 0x0012, 0, 0) == 0 { let _ = Win.end_process(h.process, 0) }
+    let _ = Win.close_handle(h.process)
+    h.process = 0
+    h.thread = 0
+}
+
+/// Starts the helper again if it stopped by itself, but not in a hurry. Gives the time for that.
+pub fn Helper.look_after(mut h: Helper, host: u64, now: u64) -> u64 needs { Win } {
+    if h.process != 0 && Win.wait_for(h.process, 0) == 0 {
+        let _ = Win.close_handle(h.process)
+        h.process = 0
+        // One that recorded is done.
+        if h.orders == "record" { h.orders = "" } else { h.again_at = now + 2_000_000_000 }
+    }
+    if h.again_at != 0 && now >= h.again_at { if !h.start(host) { h.again_at = now + 5_000_000_000 } }
+    h.again_at
+}
+
+/// The full path of this program.
+priv fn exe_path() -> str needs { Win } {
+    let room = std.Vec.filled(2048, 0u16)
+    let _ = Win.module_path(0, mut room, 2048)
+    from_wide(room)
+}
+
+test "the helper takes its shortcuts and nothing else" {
+    let snip = Hotkey { win: true, shift: true, vk: 0x53 }
+    let with = Hotkey { win: true, shift: true }
+    let k = Keeper { binds: [Bind { id: 2, key: snip }] }
+    // Other keys, and the same one with other company.
+    assert k.key(0x41, true, 1000, with) == (Verdict {}) && k.key(0x41, false, 1050, with) == (Verdict {})
+    assert k.key(0x53, true, 1100, Hotkey { win: true }) == (Verdict {}) && k.key(0x53, false, 1150, Hotkey { win: true }) == (Verdict {})
+    assert k.key(0x5B, true, 1160, Hotkey {}) == (Verdict {})
+    // Once, however long it is held, and its release too.
+    assert k.key(0x53, true, 2000, with) == (Verdict { take: true, id: 2 })
+    assert k.key(0x53, true, 2500, with) == (Verdict { take: true }) && k.key(0x53, true, 2533, with) == (Verdict { take: true })
+    assert k.key(0x53, false, 2600, with) == (Verdict { take: true }) && k.key(0x53, false, 2700, with) == (Verdict {})
+    assert k.key(0x53, true, 2650, with).id == 2
+    // The release went missing: a press later on is a new one.
+    assert k.key(0x53, true, 5000, with).id == 2
+}
+
+test "the first key after the program fell asleep wakes it" {
+    let k = Keeper { binds: [Bind { id: 2, key: Hotkey { win: true, shift: true, vk: 0x53 } }, Bind { id: 3, key: Hotkey { shift: true, vk: 0x2C } }] }
+    // Awake: no key is told.
+    assert !k.take(0x41, true, 100, Hotkey {}).wake
+    assert !k.take(0x41, false, 150, Hotkey {}).wake
+    // Asleep: the first key down is, once, and a key going up is not.
+    assert k.sleep()
+    assert !k.take(0x42, false, 200, Hotkey {}).wake
+    assert k.take(0x10, true, 300, Hotkey {}).wake
+    assert !k.take(0x42, true, 350, Hotkey { shift: true }).wake
+    // A shortcut wakes the program by itself, and so do the keys before one.
+    assert k.sleep()
+    let v = k.take(0x2C, true, 2000, Hotkey { shift: true })
+    assert v.id == 3 && !v.wake
+    assert !k.take(0x41, true, 2100, Hotkey {}).wake
+    // The Windows key alone is any key.
+    assert k.sleep()
+    assert k.take(0x5B, true, 4000, Hotkey {}).wake
+    assert k.sleep()
+    let s = k.take(0xA0, true, 6000, Hotkey { win: true })
+    assert s.soon && !s.wake
+}
+
+test "the helper says when a shortcut is about to come" {
+    let k = Keeper { binds: [Bind { id: 2, key: Hotkey { win: true, shift: true, vk: 0x53 } }, Bind { id: 3, key: Hotkey { ctrl: true, shift: true, vk: 0x58 } }] }
+    // The Windows key alone is not all of it; with Shift it is, and that is said once.
+    assert !k.key(0x5B, true, 100, Hotkey {}).soon
+    assert k.key(0xA0, true, 150, Hotkey { win: true }) == (Verdict { soon: true })
+    assert !k.key(0xA0, true, 400, Hotkey { win: true, shift: true }).soon
+    assert k.key(0x53, true, 450, Hotkey { win: true, shift: true }).id == 2
+    // Let go and held again: said again.
+    assert !k.key(0xA0, false, 500, Hotkey { win: true, shift: true }).soon
+    assert k.key(0x10, true, 600, Hotkey { win: true }).soon
+    // In the other order, too; one key too many is another combination.
+    let o = Keeper { binds: k.binds.clone() }
+    assert !o.key(0xA0, true, 100, Hotkey {}).soon && o.key(0x5C, true, 150, Hotkey { shift: true }).soon
+    let m = Keeper { binds: k.binds.clone() }
+    assert !m.key(0x5B, true, 100, Hotkey { ctrl: true, shift: true }).soon
+    // Without the Windows key nothing is said: Ctrl+Shift is held for much else.
+    assert !m.key(0xA2, true, 900, Hotkey { shift: true }).soon
+    // And not while a combination is being recorded.
+    let r = Keeper { recording: true, binds: k.binds.clone() }
+    assert !r.key(0xA0, true, 150, Hotkey { win: true }).soon
+}
+
+test "the helper records one combination" {
+    let k = Keeper { recording: true }
+    assert k.key(0x41, true, 100, Hotkey {}) == (Verdict {}) && k.key(0x41, false, 150, Hotkey {}) == (Verdict {})
+    let v = k.key(0x53, true, 300, Hotkey { win: true, shift: true })
+    assert v.take && v.told && v.key == (Hotkey { win: true, shift: true, vk: 0x53 }) && !k.recording
+    assert unpacked(v.key.packed()) == .Some(v.key)
+    assert k.key(0x53, false, 350, Hotkey {}).take && k.held == 0
+    let e = Keeper { recording: true }
+    let no = e.key(0x1B, true, 100, Hotkey {})
+    assert no.told && unpacked(no.key.packed()) == .None
+    assert (Hotkey { vk: 0x2C }).fits() && !(Hotkey { vk: 0x41, shift: true }).fits() && !(Hotkey { ctrl: true, vk: 0x5B }).fits()
+}
+
+test "orders arrive as they were given" {
+    let list = [Bind { id: 1, key: Hotkey { win: true, shift: true, vk: 0x53 } }, Bind { id: 4, key: Hotkey { vk: 0x2C } }]
+    assert orders_of(list) == "1=Win+Shift+S,4=PrintScreen"
+    let back = binds_of(orders_of(list))
+    assert back.len() == 2 && back[0] == list[0] && back[1] == list[1]
+}

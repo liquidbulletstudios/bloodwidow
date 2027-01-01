@@ -1,0 +1,594 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Finds and reads QR codes in a picture. Everything in here works on numbers that come out of the
+/// picture, so nothing is taken for granted about them: what doesn't add up is no code.
+///
+/// The way: dark and light are told apart, the three square eyes are searched for, a grid is laid
+/// through them (and the small fourth mark), read, repaired and spelled out.
+namespace bloodwidow
+
+/// How the bytes of a part are to be read.
+@derive(Copy, Eq, Show)
+pub enum Letters { Utf8, Latin, Kanji }
+
+pub struct Piece { letters: Letters, bytes: Vec<u8> }
+
+/// What a code says, and where in the picture it is.
+pub struct Code { pieces: Vec<Piece>, at: Area }
+
+// ---------------------------------------------------------------------------
+// Dark and light
+// ---------------------------------------------------------------------------
+
+/// Brightness only.
+priv struct Grey { w: u64, h: u64, v: Vec<u8> }
+
+@overflow(wrap)
+priv fn grey_of(p: Pic) -> Grey {
+    let n = p.w.to_u64() * p.h.to_u64()
+    let v = std.Vec.zeroed_u8(n)
+    for i in 0..n {
+        let o = i * 4
+        v[i] = ((p.px[o].to_u32() + p.px[o + 1].to_u32() * 5 + p.px[o + 2].to_u32() * 2) >> 3).to_u8()
+    }
+    Grey { w: p.w.to_u64(), h: p.h.to_u64(), v }
+}
+
+/// Three times as large, blended: codes with squares of one or two pixels are easier to measure.
+@overflow(wrap)
+priv fn Grey.enlarged(g: Grey) -> Grey {
+    let w = g.w * 3
+    let h = g.h * 3
+    let v = std.Vec.zeroed_u8(w * h)
+    for y in 0..h {
+        // The middle of new pixel y lies at (y - 1) / 3 of the old ones.
+        let fy = std.num.max<u64>(y, 1) - 1
+        let y0 = fy / 3
+        let y1 = std.num.min<u64>(y0 + 1, g.h - 1)
+        let ty = (fy % 3).to_u32()
+        for x in 0..w {
+            let fx = std.num.max<u64>(x, 1) - 1
+            let x0 = fx / 3
+            let x1 = std.num.min<u64>(x0 + 1, g.w - 1)
+            let tx = (fx % 3).to_u32()
+            let a = g.v[y0 * g.w + x0].to_u32() * (3 - tx) + g.v[y0 * g.w + x1].to_u32() * tx
+            let b = g.v[y1 * g.w + x0].to_u32() * (3 - tx) + g.v[y1 * g.w + x1].to_u32() * tx
+            v[y * w + x] = ((a * (3 - ty) + b * ty) / 9).to_u8()
+        }
+    }
+    Grey { w, h, v }
+}
+
+priv fn Grey.turned_over(g: Grey) -> Grey {
+    let v = std.Vec.zeroed_u8(g.v.len())
+    for i in 0..g.v.len() { v[i] = 255 - g.v[i] }
+    Grey { w: g.w, h: g.h, v }
+}
+
+/// 1 where the picture is dark.
+priv struct Ink { w: i32, h: i32, on: Vec<u8> }
+
+@inline @overflow(wrap)
+priv fn Ink.at(m: Ink, x: i32, y: i32) -> bool {
+    x >= 0 && y >= 0 && x < m.w && y < m.h && m.on[y.to_u64() * m.w.to_u64() + x.to_u64()] != 0
+}
+
+/// One line between dark and light for the whole picture: halfway between its extremes.
+priv fn Grey.plainly(g: Grey) -> Ink {
+    let lo: u8 = 255
+    let hi: u8 = 0
+    for c in g.v {
+        if c < lo { lo = c }
+        if c > hi { hi = c }
+    }
+    let line = (lo.to_u32() + hi.to_u32() + 1) / 2
+    let on = std.Vec.zeroed_u8(g.v.len())
+    for i in 0..g.v.len() { if g.v[i].to_u32() < line { on[i] = 1 } }
+    Ink { w: g.w.to_i32(), h: g.h.to_i32(), on }
+}
+
+/// Dark is what is darker than its surroundings, for shadows and pictures behind the code.
+@overflow(wrap)
+priv fn Grey.nearby(g: Grey) -> Ink {
+    let bw = (g.w + 7) / 8
+    let bh = (g.h + 7) / 8
+    let mean: Vec<u32> = std.Vec.filled(bw * bh, 0u32)
+    for by in 0..bh {
+        for bx in 0..bw {
+            let sum: u32 = 0
+            let n: u32 = 0
+            let lo: u32 = 255
+            let hi: u32 = 0
+            for y in by * 8..std.num.min<u64>(by * 8 + 8, g.h) {
+                for x in bx * 8..std.num.min<u64>(bx * 8 + 8, g.w) {
+                    let c = g.v[y * g.w + x].to_u32()
+                    sum += c
+                    n += 1
+                    if c < lo { lo = c }
+                    if c > hi { hi = c }
+                }
+            }
+            let m = sum / n
+            if hi - lo <= 24 {
+                // All of one colour: light, unless what is around it says otherwise.
+                m = lo / 2
+                if bx > 0 && by > 0 {
+                    let near = (mean[(by - 1) * bw + bx] + 2 * mean[by * bw + bx - 1] + mean[(by - 1) * bw + bx - 1]) / 4
+                    if lo < near { m = near }
+                }
+            }
+            mean[by * bw + bx] = m
+        }
+    }
+    let on = std.Vec.zeroed_u8(g.v.len())
+    for by in 0..bh {
+        let y0 = if by >= 2 { by - 2 } else { 0 }
+        let y1 = std.num.min<u64>(by + 3, bh)
+        for bx in 0..bw {
+            let x0 = if bx >= 2 { bx - 2 } else { 0 }
+            let x1 = std.num.min<u64>(bx + 3, bw)
+            let sum: u32 = 0
+            for y in y0..y1 { for x in x0..x1 { sum += mean[y * bw + x] } }
+            let line = sum / ((y1 - y0) * (x1 - x0)).to_u32()
+            for y in by * 8..std.num.min<u64>(by * 8 + 8, g.h) {
+                for x in bx * 8..std.num.min<u64>(bx * 8 + 8, g.w) {
+                    if g.v[y * g.w + x].to_u32() <= line { on[y * g.w + x] = 1 }
+                }
+            }
+        }
+    }
+    Ink { w: g.w.to_i32(), h: g.h.to_i32(), on }
+}
+
+// ---------------------------------------------------------------------------
+// The eyes
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Spot2 { x: f64 = 0.0, y: f64 = 0.0 }
+
+priv fn apart(a: Spot2, b: Spot2) -> f64 { std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)) }
+
+/// The middle of an eye, how large one square of the code is there, and how many lines went
+/// through it.
+@derive(Copy)
+priv struct Eye { at: Spot2 = Spot2 {}, square: f64 = 0.0, seen: u32 = 0 }
+
+/// Dark, light, dark, light, dark as 1 : 1 : 3 : 1 : 1.
+priv fn is_eye(n: [i32; 5]) -> bool {
+    let all: i32 = 0
+    for c in n {
+        if c == 0 { return false }
+        all += c
+    }
+    if all < 7 { return false }
+    let one = all.to_f64() / 7.0
+    let slack = one / 2.0
+    for i in 0u64..5u64 {
+        let k: f64 = if i == 2 { 3.0 } else { 1.0 }
+        if std.f64.abs(n[i].to_f64() - k * one) >= k * slack { return false }
+    }
+    true
+}
+
+/// Follows a line both ways from a point inside an eye. Gives its middle, as the distance from
+/// that point, and its whole width.
+priv fn across_eye(m: Ink, x: i32, y: i32, dx: i32, dy: i32, all: i32) -> Option<(f64, i32)> {
+    if !m.at(x, y) { return .None }
+    let n: [i32; 5] = [0i32; 5]
+    // Backwards: the middle, the light ring, the dark one.
+    let i: i32 = 0
+    for part in 0u64..3u64 {
+        while x - i * dx >= 0 && y - i * dy >= 0 && m.at(x - i * dx, y - i * dy) == (part != 1) && n[2 - part] <= all {
+            n[2 - part] += 1
+            i += 1
+        }
+    }
+    let back = i
+    i = 1
+    for part in 0u64..3u64 {
+        while x + i * dx < m.w && y + i * dy < m.h && m.at(x + i * dx, y + i * dy) == (part != 1) && n[2 + part] <= all {
+            n[2 + part] += 1
+            i += 1
+        }
+    }
+    let sum: i32 = 0
+    for c in n { sum += c }
+    if 5 * (if sum > all { sum - all } else { all - sum }) >= 2 * all || !is_eye(n) { return .None }
+    let first = 1 - back + n[0] + n[1]
+    .Some((first.to_f64() + n[2].to_f64() / 2.0 - 0.5, sum))
+}
+
+/// Notes the eye a row went through between `x - all` and `x`, if it is one downwards as well.
+priv fn note_eye(m: Ink, x: i32, y: i32, n: [i32; 5], mut eyes: Vec<Eye>) {
+    let all: i32 = 0
+    for c in n { all += c }
+    let mid = x - n[4] - n[3] - n[2] / 2 - 1
+    let .Some(down) = across_eye(m, mid, y, 0, 1, all) else { return }
+    let cy = y.to_f64() + down.0
+    let .Some(flat) = across_eye(m, mid, std.f64.round(cy).to_i32(), 1, 0, all) else { return }
+    let at = Spot2 { x: mid.to_f64() + flat.0, y: cy }
+    let square = (down.1 + flat.1).to_f64() / 14.0
+    for i in 0..eyes.len() {
+        let e = eyes[i]
+        let near = std.f64.max(e.square, 1.0)
+        if std.f64.abs(e.at.x - at.x) <= near && std.f64.abs(e.at.y - at.y) <= near && std.f64.abs(e.square - square) <= std.f64.max(near * 0.5, 1.0) {
+            let k = e.seen.to_f64()
+            eyes[i] = Eye {
+                at: Spot2 { x: (e.at.x * k + at.x) / (k + 1.0), y: (e.at.y * k + at.y) / (k + 1.0) }
+                square: (e.square * k + square) / (k + 1.0), seen: e.seen + 1
+            }
+            return
+        }
+    }
+    if eyes.len() < 400 { eyes.push(Eye { at, square, seen: 1 }) }
+}
+
+priv fn find_eyes(m: Ink) -> Vec<Eye> {
+    let eyes: Vec<Eye> = []
+    let step: i32 = if m.h > 1500 { 2 } else { 1 }
+    let y: i32 = 0
+    while y < m.h {
+        let row = y.to_u64() * m.w.to_u64()
+        let n: [i32; 5] = [0i32; 5]
+        let part: u64 = 0
+        for x in 0..m.w + 1 {
+            let on = x < m.w && m.on[row + x.to_u64()] != 0
+            if on == (part % 2 == 0) {
+                n[part] += 1
+                continue
+            }
+            if part == 4 {
+                if is_eye(n) { note_eye(m, x, y, n, mut eyes) }
+                n = [n[2], n[3], n[4], 1, 0]
+                part = 3
+            } else {
+                part += 1
+                n[part] += 1
+            }
+        }
+        y += step
+    }
+    eyes.sort_by({ a, b => if a.seen > b.seen { std.Ordering.Less } else if a.seen < b.seen { std.Ordering.Greater } else { std.Ordering.Equal } })
+    if eyes.len() > 30 { eyes.truncate(30) }
+    eyes
+}
+
+/// Three eyes that may belong to one code: the corner first. The lower `off`, the better.
+@derive(Copy)
+priv struct Three { a: u64, b: u64, c: u64, off: f64 }
+
+priv fn threes(eyes: [Eye]) -> Vec<Three> {
+    let out: Vec<Three> = []
+    let n = eyes.len()
+    for i in 0..n {
+        for j in i + 1..n {
+            for k in j + 1..n {
+                let s = [eyes[i].square, eyes[j].square, eyes[k].square]
+                let lo = std.f64.min(std.f64.min(s[0], s[1]), s[2])
+                let hi = std.f64.max(std.f64.max(s[0], s[1]), s[2])
+                if hi > lo * 1.6 { continue }
+                // The corner is across from the longest side.
+                let ij = apart(eyes[i].at, eyes[j].at)
+                let jk = apart(eyes[j].at, eyes[k].at)
+                let ik = apart(eyes[i].at, eyes[k].at)
+                let t = Three { a: i, b: j, c: k, off: 0.0 }
+                let long = jk
+                let p = ij
+                let q = ik
+                if ik > jk && ik >= ij {
+                    t = Three { a: j, b: i, c: k, off: 0.0 }
+                    long = ik
+                    p = ij
+                    q = jk
+                } else if ij > jk && ij > ik {
+                    t = Three { a: k, b: i, c: j, off: 0.0 }
+                    long = ij
+                    p = ik
+                    q = jk
+                }
+                let one = (s[0] + s[1] + s[2]) / 3.0
+                if std.f64.min(p, q) < 9.0 * one || std.f64.max(p, q) > 260.0 * one { continue }
+                let square = std.f64.abs(long * long - p * p - q * q) / (long * long)
+                let even = std.f64.abs(p - q) / std.f64.max(p, q)
+                if square > 0.35 || even > 0.4 { continue }
+                t.off = square + even + (hi - lo) / hi
+                out.push(t)
+            }
+        }
+    }
+    out.sort_by({ a, b => if a.off < b.off { std.Ordering.Less } else if a.off > b.off { std.Ordering.Greater } else { std.Ordering.Equal } })
+    if out.len() > 80 { out.truncate(80) }
+    out
+}
+
+/// From the middle of an eye towards `to`: how far it is to the outside of its dark ring.
+priv fn out_of_eye(m: Ink, from: Spot2, to: Spot2) -> f64 {
+    let long = apart(from, to)
+    if long < 1.0 { return 0.0 }
+    let dx = (to.x - from.x) / long
+    let dy = (to.y - from.y) / long
+    let part: u32 = 0
+    let t: f64 = 0.0
+    while t < long {
+        let on = m.at(std.f64.round(from.x + dx * t).to_i32(), std.f64.round(from.y + dy * t).to_i32())
+        if on != (part % 2 == 0) {
+            part += 1
+            if part == 3 { return t }
+        }
+        t += 0.25
+    }
+    0.0
+}
+
+/// The size of a square along the side from `a` to `b`, measured at both ends.
+priv fn square_along(m: Ink, a: Spot2, b: Spot2) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for e in [(a, b), (a, Spot2 { x: a.x * 2.0 - b.x, y: a.y * 2.0 - b.y }), (b, a), (b, Spot2 { x: b.x * 2.0 - a.x, y: b.y * 2.0 - a.y })] {
+        let d = out_of_eye(m, e.0, e.1)
+        if d > 0.0 {
+            sum += d / 3.5
+            n += 1.0
+        }
+    }
+    if n == 0.0 { 0.0 } else { sum / n }
+}
+
+// ---------------------------------------------------------------------------
+// The grid
+// ---------------------------------------------------------------------------
+
+/// Where a point of the code is in the picture, seen from any side.
+@derive(Copy)
+priv struct Tilt { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64 }
+
+priv fn Tilt.at(l: Tilt, x: f64, y: f64) -> Spot2 {
+    let w = l.g * x + l.h * y + l.i
+    if std.f64.abs(w) < 0.000000001 { return Spot2 { x: -1.0, y: -1.0 } }
+    Spot2 { x: (l.a * x + l.b * y + l.c) / w, y: (l.d * x + l.e * y + l.f) / w }
+}
+
+/// The square from 0, 0 to 1, 1 onto four points: top left, top right, bottom right, bottom left.
+priv fn tilt_onto(p: [Spot2; 4]) -> Tilt {
+    let dx = p[0].x - p[1].x + p[2].x - p[3].x
+    let dy = p[0].y - p[1].y + p[2].y - p[3].y
+    let dx1 = p[1].x - p[2].x
+    let dx2 = p[3].x - p[2].x
+    let dy1 = p[1].y - p[2].y
+    let dy2 = p[3].y - p[2].y
+    let under = dx1 * dy2 - dx2 * dy1
+    let g: f64 = if under == 0.0 { 0.0 } else { (dx * dy2 - dx2 * dy) / under }
+    let h: f64 = if under == 0.0 { 0.0 } else { (dx1 * dy - dx * dy1) / under }
+    Tilt {
+        a: p[1].x - p[0].x + g * p[1].x, b: p[3].x - p[0].x + h * p[3].x, c: p[0].x
+        d: p[1].y - p[0].y + g * p[1].y, e: p[3].y - p[0].y + h * p[3].y, f: p[0].y
+        g, h, i: 1.0
+    }
+}
+
+/// The way back.
+priv fn Tilt.back(l: Tilt) -> Tilt {
+    Tilt {
+        a: l.e * l.i - l.f * l.h, b: l.c * l.h - l.b * l.i, c: l.b * l.f - l.c * l.e
+        d: l.f * l.g - l.d * l.i, e: l.a * l.i - l.c * l.g, f: l.c * l.d - l.a * l.f
+        g: l.d * l.h - l.e * l.g, h: l.b * l.g - l.a * l.h, i: l.a * l.e - l.b * l.d
+    }
+}
+
+/// First `r`, then `l`.
+priv fn Tilt.after(l: Tilt, r: Tilt) -> Tilt {
+    Tilt {
+        a: l.a * r.a + l.b * r.d + l.c * r.g, b: l.a * r.b + l.b * r.e + l.c * r.h, c: l.a * r.c + l.b * r.f + l.c * r.i
+        d: l.d * r.a + l.e * r.d + l.f * r.g, e: l.d * r.b + l.e * r.e + l.f * r.h, f: l.d * r.c + l.e * r.f + l.f * r.i
+        g: l.g * r.a + l.h * r.d + l.i * r.g, h: l.g * r.b + l.h * r.e + l.i * r.h, i: l.g * r.c + l.h * r.f + l.i * r.i
+    }
+}
+
+/// The small mark near the fourth corner, searched for around where it should be.
+priv fn find_mark(m: Ink, near: Spot2, ux: Spot2, uy: Spot2, reach: i32) -> Option<Spot2> {
+    let best: f64 = 0.0
+    let best_n: i32 = 0
+    let at = near
+    let hits: Vec<(Spot2, i32)> = []
+    for j in -reach * 3..reach * 3 + 1 {
+        for i in -reach * 3..reach * 3 + 1 {
+            let dx = i.to_f64() / 3.0
+            let dy = j.to_f64() / 3.0
+            let c = Spot2 { x: near.x + ux.x * dx + uy.x * dy, y: near.y + ux.y * dx + uy.y * dy }
+            if !m.at(std.f64.round(c.x).to_i32(), std.f64.round(c.y).to_i32()) { continue }
+            let n: i32 = 0
+            for v in -2i32..3i32 {
+                for u in -2i32..3i32 {
+                    let ring = std.num.max<i32>(unsigned_of(u), unsigned_of(v))
+                    let x = c.x + ux.x * u.to_f64() + uy.x * v.to_f64()
+                    let y = c.y + ux.y * u.to_f64() + uy.y * v.to_f64()
+                    if m.at(std.f64.round(x).to_i32(), std.f64.round(y).to_i32()) == (ring != 1) { n += 1 }
+                }
+            }
+            if n < 21 { continue }
+            hits.push((c, n))
+            let worth = n.to_f64() - std.f64.sqrt(dx * dx + dy * dy) * 0.15
+            if worth > best {
+                best = worth
+                best_n = n
+                at = c
+            }
+        }
+    }
+    if best_n == 0 { return .None }
+    // The middle of all places that fit as well as the best one.
+    let one = std.f64.max(std.f64.max(std.f64.abs(ux.x), std.f64.abs(ux.y)), 0.5)
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let n: f64 = 0.0
+    for h in hits {
+        if h.1 != best_n || apart(h.0, at) > one { continue }
+        x += h.0.x
+        y += h.0.y
+        n += 1.0
+    }
+    .Some(Spot2 { x: x / n, y: y / n })
+}
+
+/// The squares of a code, row by row; 1 is dark.
+pub struct Grid2 { n: u64, on: Vec<u8> }
+
+pub fn Grid2.get(g: Grid2, x: u64, y: u64) -> bool { g.on[y * g.n + x] != 0 }
+
+priv fn squares_of(m: Ink, l: Tilt, n: u64, square: f64) -> Grid2 {
+    let on = std.Vec.zeroed_u8(n * n)
+    let fine = square >= 2.6
+    for y in 0..n {
+        for x in 0..n {
+            let cx = x.to_f64() + 0.5
+            let cy = y.to_f64() + 0.5
+            let c = l.at(cx, cy)
+            let dark: u32 = if m.at(std.f64.round(c.x).to_i32(), std.f64.round(c.y).to_i32()) { 1 } else { 0 }
+            if fine {
+                // Five points, so that a speck doesn't decide.
+                for o in [(-0.2f64, -0.2f64), (0.2, -0.2), (-0.2, 0.2), (0.2, 0.2)] {
+                    let p = l.at(cx + o.0, cy + o.1)
+                    if m.at(std.f64.round(p.x).to_i32(), std.f64.round(p.y).to_i32()) { dark += 1 }
+                }
+                if dark >= 3 { on[y * n + x] = 1 }
+            } else if dark > 0 {
+                on[y * n + x] = 1
+            }
+        }
+    }
+    Grid2 { n, on }
+}
+
+/// How well the two dotted lines between the eyes fit a code of `n` squares, 0 to 1. Chance alone
+/// gives about a half.
+priv fn dotted(m: Ink, tl: Spot2, ux: Spot2, uy: Spot2, n: u64) -> f64 {
+    let good: f64 = 0.0
+    let all: f64 = 0.0
+    for i in 8..n - 8 {
+        let far_in = i.to_f64() - 3.0
+        for p in [(far_in, 3.0f64), (3.0f64, far_in)] {
+            let x = tl.x + ux.x * p.0 + uy.x * p.1
+            let y = tl.y + ux.y * p.0 + uy.y * p.1
+            if m.at(std.f64.round(x).to_i32(), std.f64.round(y).to_i32()) == (i % 2 == 0) { good += 1.0 }
+            all += 1.0
+        }
+    }
+    good / all
+}
+
+/// `hard` also tries what doesn't look like a code at first, as when seen from the side.
+priv fn read_three(m: Ink, eyes: [Eye], t: Three, hard: bool) -> Option<Code> {
+    let tl = eyes[t.a].at
+    let tr = eyes[t.b].at
+    let bl = eyes[t.c].at
+    // Clockwise, as on paper.
+    if (tr.x - tl.x) * (bl.y - tl.y) - (tr.y - tl.y) * (bl.x - tl.x) < 0.0 {
+        let o = tr
+        tr = bl
+        bl = o
+    }
+    let w = square_along(m, tl, tr)
+    let h = square_along(m, tl, bl)
+    if w <= 0.0 { w = eyes[t.a].square }
+    if h <= 0.0 { h = eyes[t.a].square }
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let across = (apart(tl, tr) / w + apart(tl, bl) / h) / 2.0 + 7.0
+    let guess = std.f64.round((across - 17.0) / 4.0).to_i32()
+    let one = (w + h) / 2.0
+    for off in [0i32, 1, -1, 2, -2, 3, -3] {
+        let version = guess + off
+        if version < 1 || version > 40 || (version < 10 && unsigned_of(off) > 2) { continue }
+        let n = (17 + version * 4).to_f64()
+        let side = n - 7.0
+        let ux = Spot2 { x: (tr.x - tl.x) / side, y: (tr.y - tl.y) / side }
+        let uy = Spot2 { x: (bl.x - tl.x) / side, y: (bl.y - tl.y) / side }
+        if !hard && dotted(m, tl, ux, uy, (17 + version * 4).to_u64()) < 0.7 { continue }
+        let plain = Spot2 { x: tr.x + bl.x - tl.x, y: tr.y + bl.y - tl.y }
+        let tries: Vec<(Spot2, f64)> = []
+        if version > 1 {
+            let near = Spot2 { x: tl.x + (ux.x + uy.x) * (n - 10.0), y: tl.y + (ux.y + uy.y) * (n - 10.0) }
+            for reach in [3i32, 7 + version / 4] {
+                if find_mark(m, near, ux, uy, reach) is .Some(d) {
+                    if tries.len() == 0 || apart(tries[0].0, d) > one { tries.push((d, n - 6.5)) }
+                    if !hard { break }
+                }
+            }
+        }
+        tries.push((plain, n - 3.5))
+        for c in tries {
+            let from = tilt_onto([Spot2 { x: 3.5, y: 3.5 }, Spot2 { x: n - 3.5, y: 3.5 }, Spot2 { x: c.1, y: c.1 }, Spot2 { x: 3.5, y: n - 3.5 }])
+            let l = tilt_onto([tl, tr, c.0, bl]).after(from.back())
+            let g = squares_of(m, l, (17 + version * 4).to_u64(), one)
+            let got = read_grid(g)
+            if got is .None {
+                // Seen in a mirror, or through glass.
+                let o = Grid2 { n: g.n, on: std.Vec.zeroed_u8(g.on.len()) }
+                for y in 0..g.n { for x in 0..g.n { o.on[x * g.n + y] = g.on[y * g.n + x] } }
+                got = read_grid(o)
+            }
+            if move got is .Some(pieces) {
+                let lo = Spot2 { x: 1000000.0, y: 1000000.0 }
+                let hi = Spot2 { x: -1000000.0, y: -1000000.0 }
+                for p in [l.at(0.0, 0.0), l.at(n, 0.0), l.at(n, n), l.at(0.0, n)] {
+                    lo = Spot2 { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+                    hi = Spot2 { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+                }
+                let x = std.f64.clamp(lo.x + 0.5, 0.0, m.w.to_f64()).to_i32()
+                let y = std.f64.clamp(lo.y + 0.5, 0.0, m.h.to_f64()).to_i32()
+                let r = std.f64.clamp(hi.x + 0.5, 0.0, m.w.to_f64()).to_i32()
+                let b = std.f64.clamp(hi.y + 0.5, 0.0, m.h.to_f64()).to_i32()
+                return .Some(Code { pieces, at: area(x, y, r - x, b - y) })
+            }
+        }
+    }
+    .None
+}
+
+/// All codes in what is dark and light.
+priv fn codes_in(m: Ink) -> Vec<Code> {
+    let eyes = find_eyes(m)
+    let used: Vec<bool> = std.Vec.filled(eyes.len(), false)
+    let out: Vec<Code> = []
+    let list = threes(eyes)
+    for i in 0..list.len() * 2 {
+        // What looks like one first, then the likeliest of the rest.
+        let hard = i >= list.len()
+        if hard && (out.len() > 0 || i - list.len() >= 6) { break }
+        let t = list[i % list.len()]
+        if used[t.a] || used[t.b] || used[t.c] { continue }
+        if read_three(m, eyes, t, hard) is .Some(c) {
+            used[t.a] = true
+            used[t.b] = true
+            used[t.c] = true
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// The codes in a picture, from top to bottom; none when there are none.
+pub fn find_codes(p: Pic) -> Vec<Code> {
+    if p.w < 21 || p.h < 21 { return [] }
+    let g = grey_of(p)
+    let found: Vec<Code> = []
+    let times: i32 = 1
+    loop {
+        for way in 0u32..4u32 {
+            let from = if way >= 2 { g.turned_over() } else { Grey { w: g.w, h: g.h, v: g.v.clone() } }
+            found = codes_in(if way % 2 == 0 { from.plainly() } else { from.nearby() })
+            if found.len() > 0 { break }
+        }
+        if found.len() > 0 || times > 1 || g.w * g.h > 1_500_000 { break }
+        g = g.enlarged()
+        times = 3
+    }
+    for i in 0..found.len() {
+        let a = found[i].at
+        found[i].at = area(a.x / times, a.y / times, a.w / times, a.h / times)
+    }
+    found.sort_by({ a, b => if a.at.y < b.at.y { std.Ordering.Less } else if a.at.y > b.at.y { std.Ordering.Greater } else { std.Ordering.Equal } })
+    found
+}
+
+priv fn unsigned_of(v: i32) -> i32 { if v < 0 { -v } else { v } }

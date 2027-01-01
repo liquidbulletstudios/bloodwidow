@@ -1,0 +1,64 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// What the program writes down in Windows itself: whether it starts at sign-in, and whether
+/// Windows' own Win+Shift+S is off. A test copy has a place of its own for that.
+namespace bloodwidow
+
+priv const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/// Where the Task Manager notes that something may not start.
+priv const APPROVED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+priv const ADVANCED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"
+priv const FOR_TESTS: str = "Software\\Blood Widow test"
+priv const NAME: str = "Blood Widow"
+
+/// The user's own part of the registry.
+priv const USER: u64 = 0xFFFFFFFF80000001
+
+priv fn read_entry(key: str, name: str) -> str needs { Win } {
+    let room = std.Vec.filled(2048, 0u16)
+    let n: u32 = 4096
+    if Win.reg_get(USER, wide(key), wide(name), 2, 0, mut room, mut n) == 0 { from_wide(room) } else { "" }
+}
+
+/// Writes an entry, or takes it away when there is nothing to write.
+priv fn write_entry(key: str, name: str, text: str) -> bool needs { Win } {
+    if text.len() == 0 {
+        let r = Win.reg_drop(USER, wide(key), wide(name))
+        // It wasn't there: just as well.
+        return r == 0 || r == 2
+    }
+    let units = wide(text)
+    Win.reg_set(USER, wide(key), wide(name), 1, units, (units.len() * 2).to_u32()) == 0
+}
+
+/// Has Windows start the program at sign-in, wherever it lies now, or no longer.
+priv fn set_startup(on: bool, trial: bool) -> bool needs { Win } {
+    let key = if trial { FOR_TESTS } else { RUN }
+    let want = if on { "\"${exe_path()}\" --background" } else { "" }
+    if read_entry(key, NAME) == want { return true }
+    if on && !trial { let _ = write_entry(APPROVED, NAME, "") }
+    write_entry(key, NAME, want)
+}
+
+/// The letters whose Windows shortcuts Explorer leaves alone, with S among them or not.
+priv fn letters_with(now: str, off: bool) -> str {
+    let out = std.text.replace(std.text.replace(now, "S", ""), "s", "")
+    if off { out.push("S") }
+    out
+}
+
+/// Whether Windows' own Win+Shift+S is turned off.
+priv fn snip_is_off(trial: bool) -> bool needs { Win } {
+    let now = read_entry(if trial { FOR_TESTS } else { ADVANCED }, "DisabledHotkeys")
+    std.text.contains(now, "S") || std.text.contains(now, "s")
+}
+
+/// Turns it off or on again. Explorer reads this at sign-in; it goes for Win+S (search) as well.
+priv fn set_snip_off(off: bool, trial: bool) -> bool needs { Win } {
+    let key = if trial { FOR_TESTS } else { ADVANCED }
+    write_entry(key, "DisabledHotkeys", letters_with(read_entry(key, "DisabledHotkeys"), off))
+}
+
+test "other letters stay as they are" {
+    assert letters_with("", true) == "S" && letters_with("S", false) == "" && letters_with("XsV", true) == "XVS" && letters_with("XS", false) == "X"
+}

@@ -1,0 +1,136 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// A window and what it takes to draw it.
+namespace bloodwidow
+
+pub struct Pane<Msg> {
+    sh: ui.Window
+    scene: ui.Scene<Msg>
+    /// Windows' own handle.
+    window: u64 = 0
+    /// There is something new to draw.
+    dirty: bool = true
+    /// The last frame asked for another one: the display's next refresh wakes the loop, and
+    /// until it has come there is no point in drawing.
+    ticking: bool = false
+    ticked: bool = false
+    /// What the pointer rests on (a box holding `Tips`).
+    tips: u64 = 0
+    /// Drawn so far.
+    frames: u64 = 0
+    /// The scale texts were measured for, 0 before there was one.
+    measured: f32 = 0.0
+}
+
+pub fn Pane.open<Msg>(w: f32, h: f32, title: str, light: bool, mode: ui.SurfaceMode) -> Option<Pane<Msg>> needs { Win, ui.WindowHost } {
+    let sh = ui.Window.open(w, h, title, if light { .Light } else { .Dark }, mode)
+    if !sh.is_open() { return .None }
+    let window = if mode is .Headless { .. } { 0u64 } else { Win.hwnd_of(sh.host_handle()) }
+    .Some(Pane<Msg> { sh: move sh, scene: ui.Scene.new<Msg>(w, h), window, tips: std.hot.box_new<Tips>(Tips {}) })
+}
+
+/// Passes one event on to what is drawn in the window. False when the window is to close.
+pub fn Pane.route<A, Msg: std.Clone + std.Storable>(mut p: Pane<Msg>, mut app: A, ev: ui.engine.HostEvent, draw: (A, mut ui.View<Msg>) -> () from { draw }, on: (mut A, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg> from { p, on }) -> bool needs { ui.WindowHost } {
+    // Keys go to what is there now, not to what was there before the last key.
+    if ui.engine.ev_needs_routes(ev) && p.scene.needs_routes_step() { let _ = p.scene.step_host_with(app, mut p.sh, draw) }
+    p.sh.route_event_with(ev, mut p.scene, mut app, draw, on)
+}
+
+/// Sees to the tooltip: it comes when the pointer has rested on a button for a moment. Gives the
+/// time at which it is due, 0 for none.
+pub fn Pane.tip<Msg>(mut p: Pane<Msg>, now: u64) -> u64 {
+    let id = std.hot.try_with_box_mut<Tips, ui.Id>(p.tips, { mut t => t.id }) ?? ui.Id.none()
+    let at = if id.is_none() { box(0.0, 0.0, 0.0, 0.0) } else { p.scene.rect_of(id) ?? box(0.0, 0.0, 0.0, 0.0) }
+    // A field that was clicked shows its caret; only the Tab key leads to a ring.
+    let ring: Option<ui.Rect> = .None
+    if p.scene.focus_visible() && !p.scene.eph.pointer_focus {
+        let on = p.scene.focused()
+        ring = p.scene.rect_of(switch_in(on))
+        if ring is .None { ring = p.scene.rect_of(on) }
+    }
+    let r = std.hot.try_with_box_mut<Tips, (u64, bool)>(p.tips, { mut t =>
+        let was = t.shown
+        if t.id != t.last {
+            t.last = t.id
+            t.since = now
+            t.shown = false
+        }
+        t.at = at
+        let moved = t.ring != ring
+        t.ring = ring
+        let due = t.since + TIP_AFTER
+        if !t.id.is_none() && !t.shown && now >= due { t.shown = true }
+        (if t.id.is_none() || t.shown { 0u64 } else { due }, moved || t.shown != was)
+    }) ?? (0, false)
+    if r.1 { p.dirty = true }
+    r.0
+}
+
+/// No window yet.
+pub fn Pane.none<Msg>() -> Pane<Msg> needs { ui.WindowHost } { Pane<Msg> { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<Msg>(0, 0.0, 0.0) } }
+
+/// How many pixels a point of this window has.
+pub fn Pane.scale<Msg>(p: Pane<Msg>) -> f32 needs { Win } {
+    if p.window == 0 { 1.0 } else { Win.dpi_of(p.window).to_f32() / 96.0 }
+}
+
+/// The window is shown at this scale from now on. How wide a text is depends on it, by a little, and
+/// the library remembers that; with another scale it measures afresh.
+pub fn Pane.at_scale<Msg>(mut p: Pane<Msg>, scale: f32) {
+    if scale == p.measured { return }
+    if p.measured != 0.0 { p.sh.fontset_rev += 1 }
+    p.measured = scale
+    p.dirty = true
+}
+
+/// Draws a frame if there is reason to and the display is ready for one. `moving` asks for
+/// another frame at the next refresh. True when a frame went out.
+pub fn Pane.draw<A, Msg: std.Storable>(mut p: Pane<Msg>, app: A, moving: bool, draw: (A, mut ui.View<Msg>) -> () from { draw }) -> bool needs { ui.WindowHost } {
+    if p.ticking && !p.ticked { return false }
+    if !(p.dirty || moving || p.ticking || p.scene.wants_frame_now()) { return false }
+    if p.dirty || moving { p.scene.invalidate() }
+    // Whatever the pointer is over says so again while it is drawn.
+    let _ = std.hot.try_with_box_mut<Tips, ()>(p.tips, { mut t => t.id = ui.Id.none() })
+    let kind = p.scene.step_host_with(app, mut p.sh, draw)
+    let again = moving || p.scene.wants_frame()
+    let _ = p.sh.present(mut p.scene, kind, again)
+    p.frames += 1
+    p.dirty = false
+    p.ticking = again
+    p.ticked = false
+    true
+}
+
+/// Why this window goes on drawing, for tests.
+pub fn Pane.why<Msg>(p: Pane<Msg>) -> str { "dirty ${p.dirty}, waits for the display ${p.ticking}, wants more ${p.scene.wants_frame_now()} ${p.scene.wants_frame()}" }
+
+/// Notes what an event means for drawing, whatever else is done with it.
+pub fn Pane.saw<Msg>(mut p: Pane<Msg>, ev: ui.engine.HostEvent) {
+    if ev.kind == ui.engine.EV_TICK { p.ticked = true } else { p.dirty = true }
+}
+
+/// Forgets how the window was laid out, and with it the lists that grew for its busiest moment. The
+/// next frame starts afresh.
+pub fn Pane.slim<Msg>(mut p: Pane<Msg>) {
+    let w = p.scene.slab.v.vw
+    let h = p.scene.slab.v.vh
+    p.scene.close()
+    p.scene = ui.Scene.new<Msg>(w, h)
+    p.sh.core.fb.clear()
+    p.sh.core.fb = ui.engine.FrameBuffers.empty()
+    p.dirty = true
+    p.ticking = false
+}
+
+pub fn Pane.close<Msg>(mut p: Pane<Msg>) needs { ui.WindowHost } {
+    p.scene.close()
+    p.sh.close()
+    // Nothing of it stays behind in the lists.
+    p.scene = ui.Scene.open<Msg>(0, 0.0, 0.0)
+    p.sh = ui.Window.headless(.Dark)
+    let _ = std.hot.try_box_drop<Tips>(p.tips)
+    p.tips = 0
+    p.window = 0
+}
+
+priv fn no_events() -> [ui.engine.HostEvent; 64] { [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64] }

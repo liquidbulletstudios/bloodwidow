@@ -1,0 +1,144 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Turning an HDR screen into an ordinary (sRGB) picture.
+///
+/// With HDR on, Windows composes the desktop in scRGB: linear light, 16-bit floats, 1.0 = 80
+/// nits. Normal white is not at 1.0 there but wherever the "SDR content brightness" slider puts
+/// it, usually 200 to 480 nits. Dividing by that puts ordinary windows back at exactly the
+/// colours a normal screen shows; only highlights brighter than white then need fitting in.
+namespace bloodwidow
+
+/// Below this share of white (linear light) a picture never changes.
+priv const KNEE: f32 = 0.6
+/// One pixel in this many is looked at to find how bright the highlights are.
+priv const SAMPLE: u64 = 61
+
+/// A half float. Negative values (colours outside sRGB) and NaN become 0.
+priv fn from_half(h: u32) -> f32 {
+    if h > 0x7C00 { return 0.0 }
+    if h == 0x7C00 { return 65504.0 }
+    let e = h >> 10
+    let frac = (h & 0x3FF).to_f32()
+    if e == 0 { return frac * 0.000000059604645 }
+    let k: f32 = if e >= 15 { (1u32 << (e - 15)).to_f32() } else { 1.0 / (1u32 << (15 - e)).to_f32() }
+    (1.0 + frac / 1024.0) * k
+}
+
+/// Fits 0 to `peak` into 0 to 1, both relative to white: straight up to the knee, then a
+/// shoulder that reaches 1 at the peak. With a peak of 1 it changes nothing.
+priv fn fitted(x: f32, peak: f32) -> f32 {
+    if x <= KNEE { return x }
+    let t = (x - KNEE) / (1.0 - KNEE)
+    let top = (std.f32.max(peak, 1.0) - KNEE) / (1.0 - KNEE)
+    std.f32.min(KNEE + (1.0 - KNEE) * t * (1.0 + t / (top * top)) / (1.0 + t), 1.0)
+}
+
+priv fn encoded(v: f32) -> u8 {
+    let v = std.f32.clamp(v, 0.0, 1.0)
+    let e = if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }
+    (e * 255.0 + 0.5).to_u8()
+}
+
+/// The brightest level that matters, relative to white: 99.9% of `samples` (the brightest
+/// channel of each pixel looked at) are at or below it, so a few glints don't dim the rest.
+priv fn peak_of(mut samples: Vec<u16>, white: f32) -> f32 {
+    let n = samples.len()
+    if n == 0 { return 1.0 }
+    samples.sort()
+    std.f32.max(from_half(samples[n - 1 - n / 1000].to_u32()) / white, 1.0)
+}
+
+/// Every channel value there can be, worked out once: a pixel is then three lookups.
+priv fn tone_table(white: f32, peak: f32) -> Vec<u8> {
+    let t = std.Vec.zeroed_u8(65536)
+    for i in 0u32..0x7C01u32 { t[i.to_u64()] = encoded(fitted(from_half(i) / white, peak)) }
+    t
+}
+
+@derive(Copy)
+pub struct HdrScreen { name: [u16; 32], white: f32 }
+
+priv fn u32_at(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+priv fn put_u32(mut b: Vec<u8>, i: u64, v: u32) { for k in 0u64..4u64 { b[i + k] = ((v >> (k.to_u32() * 8)) & 255).to_u8() } }
+
+/// Asks Windows about one display; `size` is that of the whole answer. Empty when it won't say.
+priv fn display_info(kind: u32, size: u64, path: [u8], at: u64) -> Vec<u8> needs { Sys } {
+    let b = std.Vec.zeroed_u8(size)
+    put_u32(mut b, 0, kind)
+    put_u32(mut b, 4, size.to_u32())
+    // The graphics card, then the display's number on it.
+    for i in 0u64..12u64 { b[8 + i] = path[at + i] }
+    if Win.display_info(mut b) == 0 { b } else { [] }
+}
+
+/// The displays HDR is on for right now, with their white level. Asked for with every
+/// capture: Win+Alt+B and the brightness slider change it at any time.
+priv fn hdr_screens() -> Vec<HdrScreen> needs { Sys } {
+    let found: Vec<HdrScreen> = []
+    let paths: u32 = 0
+    let modes: u32 = 0
+    if Win.display_config_sizes(2, mut paths, mut modes) != 0 { return found }
+    let p = std.Vec.zeroed_u8(paths.to_u64() * 72)
+    let m = std.Vec.zeroed_u8(modes.to_u64() * 64)
+    if Win.display_config(2, mut paths, mut p, mut modes, mut m, 0) != 0 { return found }
+    for i in 0u64..paths.to_u64() {
+        let source = i * 72
+        let target = source + 20
+        let c2 = display_info(15, 36, p, target)
+        let on = if c2.len() > 0 {
+            u32_at(c2, 32) == 2
+        } else {
+            // Bit 1: advanced colour is on. Bit 2: only for wide gamut, not HDR.
+            let c = display_info(9, 32, p, target)
+            c.len() > 0 && u32_at(c, 20) & 6 == 2
+        }
+        if !on { continue }
+        // In thousandths of 80 nits. 200 nits is a middling guess if it is not known.
+        let level = display_info(11, 24, p, target)
+        let w: u32 = if level.len() > 0 { u32_at(level, 20) } else { 0 }
+        let name = display_info(1, 84, p, source)
+        if name.len() == 0 { continue }
+        let s = HdrScreen { name: [0u16; 32], white: if w > 0 { w.to_f32() / 1000.0 } else { 2.5 } }
+        for k in 0u64..32u64 { s.name[k] = name[20 + k * 2].to_u16() | (name[21 + k * 2].to_u16() << 8) }
+        found.push(s)
+    }
+    found
+}
+
+test "half floats" {
+    assert from_half(0x3C00) == 1.0 && from_half(0x4100) == 2.5 && from_half(0x3800) == 0.5
+    assert from_half(0xBC00) == 0.0 && from_half(0x7E00) == 0.0 && from_half(0) == 0.0
+}
+
+/// The half float nearest to `v`.
+priv fn to_half(v: f32) -> u64 {
+    let lo: u32 = 0
+    let hi: u32 = 0x7BFF
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if from_half(mid) < v { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 && v - from_half(lo - 1) < from_half(lo) - v { (lo - 1).to_u64() } else { lo.to_u64() }
+}
+
+test "ordinary windows keep their exact colours on an HDR screen" {
+    for nits in [80.0f32, 200.0f32, 240.0f32, 480.0f32] {
+        let white = nits / 80.0
+        let t = tone_table(white, 1.0)
+        for i in 0u32..256u32 { assert t[to_half(linear(i.to_u8()) * white)] == i.to_u8() }
+    }
+}
+
+test "highlights keep their detail" {
+    let samples: Vec<u16> = []
+    for _ in 0u32..4000u32 { samples.push(to_half(linear(128) * 2.5).to_u16()) }
+    for i in 0u32..4000u32 { samples.push(to_half((1.0 + 3.0 * i.to_f32() / 3999.0) * 2.5).to_u16()) }
+    let peak = peak_of(mut samples, 2.5)
+    let t = tone_table(2.5, peak)
+    let a = t[to_half(2.5)]
+    let b = t[to_half(2.5 * 2.5)]
+    assert t[to_half(linear(128) * 2.5)] == 128 && a > 215 && a < b && b < 255 && t[to_half(10.0)] == 255
+}

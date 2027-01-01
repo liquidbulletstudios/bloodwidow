@@ -1,0 +1,587 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Settings, stored as TOML in the user's own settings folder, and read by the small reader here.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum ThemeMode { Light, Dark, System }
+
+@derive(Copy, Eq)
+pub enum CaptureMode {
+    /// The selection stays open with an action bar until you pick what to do.
+    ActionBar
+    /// Copied the moment the mouse is released.
+    Instant
+}
+
+/// How large the notification is.
+@derive(Copy, Eq)
+pub enum CardSize { Small, Medium, Large }
+
+/// How large everything on it is, next to the same things in Blood Widow's windows.
+pub fn CardSize.z(s: CardSize) -> f32 { match s { .Small => 0.85, .Medium => 1.0, .Large => 1.2 } }
+
+pub struct Settings {
+    theme: ThemeMode = .Dark
+    capture_mode: CaptureMode = .ActionBar
+    magnifier: bool = true
+    /// The pointer of a capture is Windows' own, with the magnifier on it. Without this both are
+    /// drawn in the capture's window, a refresh or two behind the mouse. Only in the file.
+    windows_pointer: bool = true
+    guides: bool = true
+    /// The window under the pointer lights up, and a click selects it.
+    windows: bool = true
+    toast: bool = true
+    toast_seconds: f32 = 4.0
+    toast_size: CardSize = .Medium
+    /// A click when something is captured.
+    sound: bool = true
+    /// What a capture runs through stays in the RAM for good, a few megabytes, so that none ever
+    /// waits for it. Off, all of it is given back when no key was pressed for two minutes.
+    ready: bool = true
+    /// "Faster freeze": a picture buffer per display is kept on the graphics card.
+    swift: bool = false
+    /// "Check for updates": asks GitHub for a newer version when the program starts. Off until the
+    /// user turns it on; off, nothing of the program ever uses a network.
+    news: bool = false
+    /// The user has been asked once whether they want that.
+    asked_news: bool = false
+    /// The day that was last done, and the newest version the user has been told about.
+    asked_on: str = ""
+    told: str = ""
+    start_with_windows: bool = false
+    first_run_done: bool = false
+    region_keys: Vec<Hotkey> = [Hotkey { shift: true, win: true, vk: 0x58 }]
+    display_keys: Vec<Hotkey> = [Hotkey { shift: true, vk: 0x2C }]
+    /// For text and QR codes; none until the user picks one.
+    read_keys: Vec<Hotkey> = []
+    /// For the area of the last capture, once more.
+    again_keys: Vec<Hotkey> = [Hotkey { shift: true, win: true, vk: 0x5A }]
+    /// Begins a recording, and ends it.
+    film_keys: Vec<Hotkey> = [Hotkey { shift: true, win: true, vk: 0x46 }]
+    /// Pictures a second, and what else is in it.
+    film_rate: u32 = 60
+    film_sound: bool = true
+    film_mic: bool = false
+    film_pointer: bool = true
+    /// Where that was; empty before there was one.
+    last: Area = Area {}
+    // What the editor was last set to.
+    ink: Rgb = RED
+    stroke: f32 = 4.0
+    text_size: f32 = 28.0
+    filled: bool = false
+    colours: Colours = Colours {}
+}
+
+/// A test copy: `BLOODWIDOW_HOME` gives it its own settings and its own place as the one running
+/// copy, so it never meets the installed one.
+priv fn test_home() -> Option<str> needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOODWIDOW_HOME") }
+
+priv fn settings_dir() -> str needs { std.sys.Env } {
+    if test_home() is .Some(h) { return "$h\\config" }
+    let base = std.sys.Env.var_non_empty("APPDATA") ?? "C:"
+    "$base\\LIQUIDBULLET\\Blood Widow"
+}
+
+priv fn settings_path() -> str needs { std.sys.Env } { "${settings_dir()}\\settings.toml" }
+
+/// One value of a settings file.
+priv enum Val {
+    Str { v: str },
+    Int { v: i64 },
+    Float { v: f64 },
+    Bool { v: bool },
+    List { items: Vec<Val> },
+}
+
+/// A settings file, read: `key = value` lines, before the first `[table]` heading or under one.
+/// That is the part of TOML this program writes and that people write by hand: text in either
+/// kind of quotes, whole and decimal numbers, true and false, and lists of those, over several
+/// lines too. A line of any other kind is left out, and the rest of the file still counts.
+priv struct Read {
+    under: Vec<str> = []
+    keys: Vec<str> = []
+    vals: Vec<Val> = []
+    tables: Vec<str> = []
+    at: str = ""
+}
+
+priv fn to_line_end(t: str, mut i: u64) {
+    while i < t.len() && t.byte(i) != 10 { i += 1 }
+}
+
+priv fn past_blanks(t: str, mut i: u64) {
+    while i < t.len() && (t.byte(i) == 32 || t.byte(i) == 9) { i += 1 }
+}
+
+/// Past spaces, line ends and comments: what may stand between the items of a list.
+priv fn past_gaps(t: str, mut i: u64) {
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 35 {
+            to_line_end(t, mut i)
+        } else if c == 32 || c == 9 || c == 13 || c == 10 {
+            i += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+/// "12", "-3", "1_000", "7.5", "2.5e-3": nothing else.
+priv fn number(s: str) -> Option<Val> {
+    let i: u64 = 0
+    let minus = false
+    if s.len() > 0 && (s.byte(0) == 45 || s.byte(0) == 43) {
+        minus = s.byte(0) == 45
+        i = 1
+    }
+    let whole: f64 = 0.0
+    let n: i64 = 0
+    let digits: u32 = 0
+    while i < s.len() && (is_digit(s.byte(i)) || s.byte(i) == 95) {
+        if s.byte(i) != 95 {
+            let d = s.byte(i) - 48
+            whole = whole * 10.0 + d.to_f64()
+            if digits < 18 { n = n * 10 + d.to_i64() }
+            digits += 1
+        }
+        i += 1
+    }
+    if digits == 0 { return .None }
+    if i == s.len() {
+        if digits > 18 { return .None }
+        return .Some(Val.Int { v: if minus { 0 - n } else { n } })
+    }
+    let scale: f64 = 1.0
+    if s.byte(i) == 46 {
+        i += 1
+        let after = i
+        while i < s.len() && is_digit(s.byte(i)) {
+            whole = whole * 10.0 + (s.byte(i) - 48).to_f64()
+            scale = scale * 10.0
+            i += 1
+        }
+        if i == after { return .None }
+    }
+    let x = whole / scale
+    if i < s.len() {
+        if s.byte(i) != 101 && s.byte(i) != 69 { return .None }
+        i += 1
+        let down = false
+        if i < s.len() && (s.byte(i) == 45 || s.byte(i) == 43) {
+            down = s.byte(i) == 45
+            i += 1
+        }
+        let e: u32 = 0
+        let from = i
+        while i < s.len() && is_digit(s.byte(i)) {
+            e = e * 10 + (s.byte(i) - 48).to_u32()
+            if e > 400 { return .None }
+            i += 1
+        }
+        if i == from || i < s.len() { return .None }
+        let ten: f64 = 1.0
+        while e > 0 {
+            ten = ten * 10.0
+            e -= 1
+        }
+        x = if down { x / ten } else { x * ten }
+    }
+    .Some(Val.Float { v: if minus { 0.0 - x } else { x } })
+}
+
+/// The value that begins at `i`, which is then behind it. None when it is none of ours.
+priv fn value_at(t: str, mut i: u64, deep: u32) -> Option<Val> {
+    past_blanks(t, mut i)
+    if i >= t.len() { return .None }
+    let c = t.byte(i)
+    if c == 34 {
+        let out: Vec<u8> = []
+        i += 1
+        while i < t.len() {
+            let b = t.byte(i)
+            i += 1
+            if b == 34 { return .Some(Val.Str { v: std.text.from_utf8_lossy(out) }) }
+            if b == 10 { return .None }
+            if b != 92 {
+                out.push(b)
+                continue
+            }
+            if i >= t.len() { return .None }
+            let e = t.byte(i)
+            i += 1
+            if e == 110 {
+                out.push(10)
+            } else if e == 116 {
+                out.push(9)
+            } else if e == 114 {
+                out.push(13)
+            } else if e == 34 || e == 92 {
+                out.push(e)
+            } else {
+                return .None
+            }
+        }
+        return .None
+    }
+    if c == 39 {
+        i += 1
+        let from = i
+        while i < t.len() && t.byte(i) != 39 && t.byte(i) != 10 { i += 1 }
+        if i >= t.len() || t.byte(i) != 39 { return .None }
+        i += 1
+        return .Some(Val.Str { v: t[from..i - 1].clone() })
+    }
+    if c == 91 {
+        if deep > 8 { return .None }
+        let items: Vec<Val> = []
+        i += 1
+        while i < t.len() {
+            past_gaps(t, mut i)
+            if i >= t.len() { return .None }
+            if t.byte(i) == 93 {
+                i += 1
+                return .Some(Val.List { items: items })
+            }
+            let .Some(x) = value_at(t, mut i, deep + 1) else { return .None }
+            items.push(x.clone())
+            past_gaps(t, mut i)
+            if i >= t.len() { return .None }
+            if t.byte(i) == 44 {
+                i += 1
+            } else if t.byte(i) != 93 {
+                return .None
+            }
+        }
+        return .None
+    }
+    let from = i
+    while i < t.len() && (is_digit(t.byte(i)) || (t.byte(i) >= 97 && t.byte(i) <= 122) || t.byte(i) == 69 || t.byte(i) == 43 || t.byte(i) == 45 || t.byte(i) == 46 || t.byte(i) == 95) { i += 1 }
+    let word = t[from..i]
+    if word == "true" { return .Some(Val.Bool { v: true }) }
+    if word == "false" { return .Some(Val.Bool { v: false }) }
+    number(word)
+}
+
+priv fn Read.from_text(t: str) -> Read {
+    let r = Read {}
+    let cur = ""
+    let i: u64 = 0
+    if t.len() >= 3 && t.byte(0) == 0xEF && t.byte(1) == 0xBB && t.byte(2) == 0xBF { i = 3 }
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            i += 1
+            continue
+        }
+        if c == 35 {
+            to_line_end(t, mut i)
+            continue
+        }
+        if c == 91 {
+            // A heading. One of a kind this program has none of gets a name that is never asked for.
+            let from = i + 1
+            to_line_end(t, mut i)
+            let end = from
+            while end < i && t.byte(end) != 93 { end += 1 }
+            cur = if end < i { t[from..end].trim().clone() } else { "[" }
+            if cur.len() == 0 || cur.byte(0) == 91 {
+                cur = "["
+            } else {
+                r.tables.push(cur.clone())
+            }
+            continue
+        }
+        let from = i
+        while i < t.len() && (is_digit(t.byte(i)) || (t.byte(i) >= 97 && t.byte(i) <= 122) || (t.byte(i) >= 65 && t.byte(i) <= 90) || t.byte(i) == 95 || t.byte(i) == 45) { i += 1 }
+        let key = t[from..i]
+        past_blanks(t, mut i)
+        if key.len() == 0 || i >= t.len() || t.byte(i) != 61 {
+            to_line_end(t, mut i)
+            continue
+        }
+        i += 1
+        let v = value_at(t, mut i, 0)
+        past_blanks(t, mut i)
+        let whole = i >= t.len() || t.byte(i) == 10 || t.byte(i) == 13 || t.byte(i) == 35
+        to_line_end(t, mut i)
+        if v is .Some(x) {
+            if whole {
+                r.under.push(cur.clone())
+                r.keys.push(key.clone())
+                r.vals.push(x.clone())
+            }
+        }
+    }
+    r
+}
+
+priv fn Read.get(r: Read, key: str) -> Option<Val> {
+    let found: Option<Val> = .None
+    for i in 0..r.keys.len() {
+        if r.under[i] == r.at && r.keys[i] == key { found = .Some(r.vals[i].clone()) }
+    }
+    found
+}
+
+priv fn Read.get_str(r: Read, key: str) -> Option<str> {
+    let .Some(x) = r.get(key) else { return .None }
+    if x is .Str { v } { return .Some(v) }
+    .None
+}
+
+priv fn Read.get_int(r: Read, key: str) -> Option<i64> {
+    let .Some(x) = r.get(key) else { return .None }
+    if x is .Int { v } { return .Some(v) }
+    .None
+}
+
+priv fn Read.get_float(r: Read, key: str) -> Option<f64> {
+    let .Some(x) = r.get(key) else { return .None }
+    if x is .Float { v } { return .Some(v) }
+    .None
+}
+
+priv fn Read.get_bool(r: Read, key: str) -> Option<bool> {
+    let .Some(x) = r.get(key) else { return .None }
+    if x is .Bool { v } { return .Some(v) }
+    .None
+}
+
+priv fn Read.get_array(r: Read, key: str) -> Option<Vec<Val>> {
+    let .Some(x) = r.get(key) else { return .None }
+    if x is .List { items } { return .Some(items) }
+    .None
+}
+
+/// What stands under a heading, if the file has it.
+priv fn Read.get_table(r: Read, name: str) -> Option<Read> {
+    if r.at.len() > 0 { return .None }
+    for t in r.tables {
+        if t == name { return .Some(Read { under: r.under.clone(), keys: r.keys.clone(), vals: r.vals.clone(), at: name.clone() }) }
+    }
+    .None
+}
+
+priv fn rgb_at(v: Read, key: str) -> Option<Rgb> {
+    let .Some(items) = v.get_array(key) else { return .None }
+    if items.len() < 3 { return .None }
+    let part: [u8; 3] = [0, 0, 0]
+    for i in 0u64..3u64 {
+        let n = match items[i] { .Int { v } => v, _ => return .None }
+        if n < 0 || n > 255 { return .None }
+        part[i] = n.to_u8()
+    }
+    .Some(rgb(part[0], part[1], part[2]))
+}
+
+/// Four whole numbers: a place on the desktop with something in it.
+priv fn area_at(v: Read, key: str) -> Option<Area> {
+    let .Some(items) = v.get_array(key) else { return .None }
+    if items.len() != 4 { return .None }
+    let part: [i32; 4] = [0, 0, 0, 0]
+    for i in 0u64..4u64 {
+        let n = match items[i] { .Int { v } => v, _ => return .None }
+        if n < -100000 || n > 100000 { return .None }
+        part[i] = n.to_i32()
+    }
+    if part[2] < 1 || part[3] < 1 { return .None }
+    .Some(area(part[0], part[1], part[2], part[3]))
+}
+
+/// "2026-12-30": digits and dashes, nothing else.
+priv fn is_day(s: str) -> bool {
+    if s.len() < 8 || s.len() > 10 { return false }
+    for i in 0..s.len() { if !(s.byte(i) == 45 || s.byte(i) >= 48 && s.byte(i) <= 57) { return false } }
+    true
+}
+
+priv fn number_at(v: Read, key: str) -> Option<f32> {
+    if v.get_float(key) is .Some(f) { return .Some(f.to_f32()) }
+    if v.get_int(key) is .Some(i) { return .Some(i.to_f32()) }
+    .None
+}
+
+/// A list of shortcuts (or a single one as plain text). None when it isn't there.
+priv fn hotkeys_at(v: Read, key: str) -> Option<Vec<Hotkey>> {
+    let out: Vec<Hotkey> = []
+    if v.get_str(key) is .Some(one) {
+        if Hotkey.parse(one) is .Some(k) { out.push(k) }
+        return .Some(out)
+    }
+    let .Some(items) = v.get_array(key) else { return .None }
+    for item in items {
+        if item is .Str { v } { if Hotkey.parse(v) is .Some(k) { out.push(k) } }
+    }
+    .Some(out)
+}
+
+/// What the text says; anything missing or unreadable keeps its default.
+pub fn Settings.from_text(text: str) -> Settings {
+    let s = Settings {}
+    let v = Read.from_text(text)
+    s.theme = match v.get_str("theme") ?? "" { "light" => .Light, "system" => .System, _ => .Dark }
+    s.capture_mode = if (v.get_str("capture_mode") ?? "") == "instant" { .Instant } else { .ActionBar }
+    s.magnifier = v.get_bool("magnifier") ?? s.magnifier
+    s.windows_pointer = v.get_bool("windows_pointer") ?? s.windows_pointer
+    s.guides = v.get_bool("guides") ?? s.guides
+    s.windows = v.get_bool("windows") ?? s.windows
+    s.toast = v.get_bool("toast") ?? s.toast
+    s.toast_seconds = std.f32.clamp(number_at(v, "toast_seconds") ?? s.toast_seconds, 1.0, 30.0)
+    s.toast_size = match v.get_str("toast_size") ?? "" { "small" => .Small, "large" => .Large, _ => .Medium }
+    s.sound = v.get_bool("sound") ?? s.sound
+    s.ready = v.get_bool("always_ready") ?? s.ready
+    s.swift = v.get_bool("faster_freeze") ?? s.swift
+    s.news = v.get_bool("check_for_updates") ?? s.news
+    s.asked_news = v.get_bool("asked_about_updates") ?? s.asked_news
+    s.asked_on = v.get_str("asked_on") ?? ""
+    s.told = v.get_str("told_about") ?? ""
+    s.start_with_windows = v.get_bool("start_with_windows") ?? s.start_with_windows
+    s.first_run_done = v.get_bool("first_run_done") ?? s.first_run_done
+    if v.get_table("hotkeys") is .Some(h) {
+        if hotkeys_at(h, "region") is .Some(k) { s.region_keys = k }
+        if hotkeys_at(h, "fullscreen") is .Some(k) { s.display_keys = k }
+        if hotkeys_at(h, "text") is .Some(k) { s.read_keys = k }
+        if hotkeys_at(h, "record") is .Some(k) { s.film_keys = k }
+        if hotkeys_at(h, "last_area") is .Some(k) { s.again_keys = k }
+    }
+    if area_at(v, "last_area") is .Some(a) { s.last = a }
+    if v.get_table("recording") is .Some(r) {
+        s.film_rate = match r.get_int("frames_per_second") ?? 60 { 30 => 30, 120 => 120, _ => 60 }
+        s.film_sound = r.get_bool("sound") ?? s.film_sound
+        s.film_mic = r.get_bool("microphone") ?? s.film_mic
+        s.film_pointer = r.get_bool("cursor") ?? s.film_pointer
+    }
+    if v.get_table("editor") is .Some(e) {
+        s.ink = rgb_at(e, "color") ?? s.ink
+        s.stroke = std.f32.clamp(number_at(e, "stroke") ?? s.stroke, 1.0, 40.0)
+        s.text_size = std.f32.clamp(number_at(e, "text_size") ?? s.text_size, 8.0, 160.0)
+        s.filled = e.get_bool("filled") ?? s.filled
+    }
+    if v.get_table("colors") is .Some(c) {
+        s.colours = Colours {
+            accent: rgb_at(c, "accent"), background: rgb_at(c, "background"), cards: rgb_at(c, "cards"), text: rgb_at(c, "text")
+            banner: rgb_at(c, "banner"), selection: rgb_at(c, "selection")
+            dim: match c.get_int("dim") { .Some(d) => if d >= 0 && d <= 255 { Option<u8>.Some(d.to_u8()) } else { Option<u8>.None }, .None => Option<u8>.None }
+        }
+    }
+    s
+}
+
+priv fn put_rgb(mut out: str, key: str, c: Option<Rgb>) {
+    if c is .Some(c) { out.push("$key = [${c.r}, ${c.g}, ${c.b}]\n") }
+}
+
+priv fn put_keys(mut out: str, key: str, list: [Hotkey]) {
+    out.push("$key = [")
+    for i in 0..list.len() {
+        if i > 0 { out.push(", ") }
+        out.push("\"${list[i].text()}\"")
+    }
+    out.push("]\n")
+}
+
+/// One decimal is all these need.
+priv fn tenths(x: f32) -> str {
+    let n = std.f32.round(x * 10.0).to_i64()
+    "${n / 10}.${n % 10}"
+}
+
+pub fn Settings.to_text(s: Settings) -> str {
+    let out = "theme = \"${match s.theme { .Light => "light", .Dark => "dark", .System => "system" }}\"\n"
+    out.push("capture_mode = \"${match s.capture_mode { .ActionBar => "action_bar", .Instant => "instant" }}\"\n")
+    out.push("magnifier = ${s.magnifier}\nwindows_pointer = ${s.windows_pointer}\nguides = ${s.guides}\nwindows = ${s.windows}\ntoast = ${s.toast}\ntoast_seconds = ${tenths(s.toast_seconds)}\ntoast_size = \"${match s.toast_size { .Small => "small", .Medium => "medium", .Large => "large" }}\"\nsound = ${s.sound}\nalways_ready = ${s.ready}\nfaster_freeze = ${s.swift}\n")
+    out.push("start_with_windows = ${s.start_with_windows}\nfirst_run_done = ${s.first_run_done}\n")
+    if s.last.w > 0 { out.push("last_area = [${s.last.x}, ${s.last.y}, ${s.last.w}, ${s.last.h}]\n") }
+    out.push("check_for_updates = ${s.news}\nasked_about_updates = ${s.asked_news}\n")
+    // Only what this program wrote there itself, in case the file was changed by hand.
+    if version_number(s.told) != 0 { out.push("told_about = \"${version_text(version_number(s.told))}\"\n") }
+    if is_day(s.asked_on) { out.push("asked_on = \"${s.asked_on}\"\n") }
+    out.push("\n[hotkeys]\n")
+    put_keys(mut out, "region", s.region_keys)
+    put_keys(mut out, "fullscreen", s.display_keys)
+    put_keys(mut out, "text", s.read_keys)
+    put_keys(mut out, "last_area", s.again_keys)
+    put_keys(mut out, "record", s.film_keys)
+    out.push("\n[recording]\nframes_per_second = ${s.film_rate}\nsound = ${s.film_sound}\nmicrophone = ${s.film_mic}\ncursor = ${s.film_pointer}\n")
+    out.push("\n[editor]\n")
+    put_rgb(mut out, "color", .Some(s.ink))
+    out.push("stroke = ${tenths(s.stroke)}\ntext_size = ${tenths(s.text_size)}\nfilled = ${s.filled}\n")
+    out.push("\n[colors]\n")
+    put_rgb(mut out, "accent", s.colours.accent)
+    put_rgb(mut out, "background", s.colours.background)
+    put_rgb(mut out, "cards", s.colours.cards)
+    put_rgb(mut out, "text", s.colours.text)
+    put_rgb(mut out, "banner", s.colours.banner)
+    put_rgb(mut out, "selection", s.colours.selection)
+    if s.colours.dim is .Some(d) { out.push("dim = $d\n") }
+    out
+}
+
+pub fn Settings.load() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(settings_path())? } catch { _ => {
+        if test_home() is .Some(_) { return Settings {} }
+        // From when it was called Blood Snipe; the next change writes them to the new place.
+        let base = std.sys.Env.var_non_empty("APPDATA") ?? "C:"
+        try { std.sys.Fs.read_text("$base\\LIQUIDBULLET\\Blood Snipe\\settings.toml")? } catch { _ => return Settings {} }
+    } }
+    Settings.from_text(text)
+}
+
+/// Written beside the file and moved over it, so a crash never leaves half a file. False when
+/// that didn't work.
+pub fn Settings.save(s: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(settings_dir())?
+        let path = settings_path()
+        let next = "$path.tmp"
+        let bytes: Vec<u8> = []
+        bytes.push_str(s.to_text())
+        std.sys.Fs.write(next, bytes)?
+        std.sys.Fs.rename(next, path)?
+        true
+    } catch { _ => false }
+}
+
+test "settings read back as they were written" {
+    let s = Settings { theme: .System, capture_mode: .Instant, windows: false, toast_seconds: 7.5, toast_size: .Small, sound: false, ready: false, swift: true, first_run_done: true }
+    s.region_keys.push(Hotkey { ctrl: true, alt: true, vk: 0x53 })
+    s.display_keys = []
+    s.read_keys = [Hotkey { win: true, alt: true, vk: 0x54 }]
+    s.again_keys = []
+    s.news = true
+    s.asked_news = true
+    s.told = "0.3.0"
+    s.asked_on = "2026-12-30"
+    s.last = area(-1920, 30, 640, 480)
+    s.colours = Colours { accent: .Some(rgb(1, 2, 3)), dim: .Some(99) }
+    let back = Settings.from_text(s.to_text())
+    assert back.theme == .System && back.capture_mode == .Instant && back.toast_seconds == 7.5 && back.toast_size == .Small && !back.windows && !back.sound && !back.ready && back.swift && back.first_run_done
+    assert back.region_keys == s.region_keys && back.display_keys.len() == 0 && back.read_keys == s.read_keys && back.colours == s.colours && back.ink == s.ink
+    assert back.news && back.asked_news && !(Settings.from_text("new_versions = true")).news && back.told == "0.3.0" && back.asked_on == "2026-12-30" && !std.text.contains((Settings { told: "x\"y", asked_on: "\"" }).to_text(), "told")
+    assert back.last == s.last && back.again_keys.len() == 0 && Settings.from_text("last_area = [1, 2, 0, 5]").last == (Area {}) && Settings.from_text("last_area = [1, 2]").last == (Area {})
+}
+
+test "half a settings file still counts" {
+    // Square corners are gone for now: a file that asks for them is read all the same, and loses that.
+    let q = Settings.from_text("square_corners = true\nguides = false\n")
+    assert !q.guides && !std.text.contains(q.to_text(), "square")
+    let s = Settings.from_text("theme = \"light\"\n[hotkeys]\nregion = \"Win+Shift+S\"\n")
+    assert s.theme == .Light && s.region_keys.len() == 1 && s.region_keys[0].text() == "Win+Shift+S" && s.display_keys.len() == 1
+    let t = Settings.from_text("this is not toml")
+    assert t.theme == .Dark && t.region_keys.len() == 1
+}
+
+test "a settings file written by hand is read" {
+    let s = Settings.from_text("# mine\ntheme   =   'light'   # bright\nmagnifier=false\ntoast_seconds = 12\nlast_area = [ 10, -20,\n   1_000, 300, # the size\n]\nthis line is nothing\nsound = maybe\n\n[hotkeys] # the keys\nregion = \"Win+Shift+S\"\nfullscreen = [\"PrintScreen\", 'Ctrl+Alt+F',]\n[editor]\nstroke = 2.5e0\ncolor = [1, 2, 3]\n[colors]\ndim = 120\n")
+    assert s.theme == .Light && !s.magnifier && s.toast_seconds == 12.0 && s.sound && s.last == area(10, -20, 1000, 300)
+    assert s.region_keys.len() == 1 && s.region_keys[0].text() == "Win+Shift+S" && s.display_keys.len() == 2
+    assert s.stroke == 2.5 && s.ink == rgb(1, 2, 3) && s.colours.dim == .Some(120)
+    // Windows line ends, and a mark at the start that some editors put there.
+    let w = Settings.from_text("\u{FEFF}theme = \"light\"\r\nguides = false\r\n[recording]\r\nframes_per_second = 120\r\n")
+    assert w.theme == .Light && !w.guides && w.film_rate == 120
+}

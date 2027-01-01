@@ -1,0 +1,116 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The title bar of the program's own windows: the logo with the name at the left, then room for the
+/// window's own controls, and minimise, maximise and close at the right. Empty space in the bar
+/// moves the window.
+namespace bloodwidow
+
+/// High enough for the logo to be as far from the top of the window as from its left side.
+priv const TITLE_H: f32 = 64.0
+/// What the window buttons take at the right, with a little room before them.
+priv const WINDOW_BUTTONS: f32 = 146.0
+/// The face with Windows' own signs for them.
+priv const FACE_SIGNS: u8 = 20
+/// The place among a window's pictures that the logo has; strips of a sheet have the first ones.
+priv const LOGO_SLOT: u32 = 64
+
+/// How large the logo is there, name and all. Its height makes whole pixels at every scale Windows
+/// offers, and still shows the spider with all her legs.
+priv const LOGO_W: f32 = 88.0
+priv const LOGO_H: f32 = 32.0
+/// Where it begins, from the left and from the top, and where it ends.
+priv const LOGO_AT: f32 = 16.0
+priv const TITLE_END: f32 = LOGO_AT + LOGO_W
+
+/// The logo in a title bar, or nothing before it is there.
+priv fn title_logo() -> ui.ImageId { match ui.ExternalSlot.new(LOGO_SLOT) { .Some(s) => ui.ImageId.external(s), .None => ui.ImageId.none() } }
+
+/// The logo on the open group, a title bar; after everything that is painted.
+priv fn draw_logo<M>(mut v: ui.View<M>) {
+    put(mut v, "logo", box(LOGO_AT, LOGO_AT, LOGO_W, LOGO_H), ui.StyleId.none()) { mut v => v.image("i", ui.Size { w: LOGO_W, h: LOGO_H }, title_logo()) }
+}
+
+/// How the window buttons look at the moment.
+@derive(Copy, Eq)
+pub struct Buttons {
+    on: u64 = 0
+    down: u64 = 0
+    maximised: bool = false
+    /// The window is in front.
+    front: bool = true
+}
+
+/// The window buttons, at the right end of the open group; `w` is how wide that is.
+priv fn paint_buttons<M>(mut v: ui.View<M>, k: Look, w: f32, b: Buttons) {
+    let font = ui.Font.sized(10.0, FACE_SIGNS)
+    let codes: [u64; 3] = [MINIMISE, MAXIMISE, CLOSE]
+    // ChromeMinimize, ChromeMaximize or ChromeRestore, and ChromeClose in Windows' own font.
+    let signs: [str; 3] = [letter(0xE921), letter(if b.maximised { 0xE923 } else { 0xE922 }), letter(0xE8BB)]
+    for i in 0u64..3u64 {
+        let r = box(w - BUTTON_W * (3 - i).to_f32(), 0.0, BUTTON_W, TITLE_H)
+        let on = b.on == codes[i]
+        let down = b.down == codes[i]
+        let c = if b.front || on { k.text } else { k.dim }
+        if on {
+            let red = codes[i] == CLOSE
+            fill(mut v, r, if red { ink_a(rgb(196, 43, 28), if down { 230 } else { 255 }) } else if down { k.surface_hi } else { k.surface }, 0.0)
+            if red { c = ink(WHITE) }
+        }
+        // Each sign fills a square as large as the font.
+        let _ = v.paint_text(signs[i], ui.PaintText { at: box(r.x + (BUTTON_W - 10.0) / 2.0, TITLE_H / 2.0 - 10.0, 20.0, 20.0), color: c, font })
+    }
+}
+
+/// The font with those signs; Windows 10 has an older one.
+priv fn load_signs(mut sh: ui.Window) needs { ui.WindowHost } { let _ = sh.font(FACE_SIGNS, "Segoe Fluent Icons", 0) || sh.font(FACE_SIGNS, "Segoe MDL2 Assets", 0) }
+
+/// What a window with such a bar has told Windows about itself.
+pub struct Bar { scale: f32 = 0.0, light: bool = false, told: bool = false, takes: Vec<ui.Rect> = [], looks: Buttons = Buttons {} }
+
+/// Reads what the pointer does to the window buttons. True when they have to be drawn again.
+pub fn Bar.watch(mut b: Bar, window: u64) -> bool needs { Win, Proc } {
+    if window == 0 { return false }
+    let s = Proc.prop(window, BUTTONS)
+    let now = Buttons { on: s >> 8 & 255, down: s >> 16 & 255, maximised: Win.maximised(window) != 0, front: Win.foreground() == window }
+    if now == b.looks { return false }
+    b.looks = now
+    true
+}
+
+/// Tells Windows which parts of the bar are controls and draws the logo for the display's scale
+/// and the theme, if anything of that is new.
+pub fn Bar.tell<M>(mut b: Bar, mut p: Pane<M>, light: bool, takes: Vec<ui.Rect>) needs { Win, ui.WindowHost } {
+    let scale = p.scale()
+    if b.scale != scale || b.light != light {
+        b.scale = scale
+        b.light = light
+        let l = lockup(std.f32.round(LOGO_W * scale).to_u32(), std.f32.round(LOGO_H * scale).to_u32(), light)
+        if ui.ExternalSlot.new(LOGO_SLOT) is .Some(slot) { let _ = p.sh.upload_external(slot, l.px, l.w.to_u64(), l.h.to_u64(), .Bgra8) }
+        p.dirty = true
+    }
+    if p.window == 0 || (b.told && takes == b.takes) { return }
+    b.told = true
+    let all: Vec<f32> = []
+    for r in takes { for n in [r.x, r.y, r.w, r.h] { all.push(n) } }
+    // The buttons are drawn here (1) and F11 stays an ordinary key (4).
+    let _ = Win.set_titlebar(p.window, TITLE_H, 5, all, takes.len().to_u32())
+    b.takes = takes.clone()
+}
+
+/// Gives a new window the program's icon and a place on the display with the pointer: `w` by `h`
+/// points, but never larger than fits.
+priv fn set_window<M>(mut p: Pane<M>, w: f32, h: f32, least_w: f32, least_h: f32) needs { Win, ui.WindowHost } {
+    let _ = Win.set_prop(p.window, BUTTONS, 1)
+    load_signs(mut p.sh)
+    let i = logo(64, true)
+    let _ = Win.set_icon(p.window, swapped(i.px), 64, 64)
+    let d = display_at(.None)
+    let r = d.work
+    let pw = std.f32.min(std.f32.max(w, least_w) * d.scale, r.w.to_f32() * 0.92).to_i32()
+    let ph = std.f32.min(std.f32.max(h, least_h) * d.scale, r.h.to_f32() * 0.90).to_i32()
+    // Twice: on a display with another scale Windows changes the size after the first time.
+    for _ in 0..2 { let _ = Win.place(p.window, 0, r.x + (r.w - pw) / 2, r.y + ((r.h - ph).to_f32() / 2.2).to_i32(), pw, ph, 0x0010) }
+}
+
+/// Shows it, after its first frame has been drawn.
+priv fn show_window<M>(p: Pane<M>) needs { Win } { let _ = Win.place(p.window, 0, 0, 0, 0, 0, 0x0043) }

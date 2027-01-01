@@ -1,0 +1,984 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Freezing the screen.
+///
+/// The picture never leaves the graphics card on its way back to the screen: Windows hands over
+/// what each display shows (desktop duplication) and the card copies it into the layer under the
+/// capture tools, in the same window. The tools are already drawn by then, so a capture only has
+/// to copy and show. The copy for reading pixels (magnifier, saving) follows on its own and
+/// nothing waits for it.
+namespace bloodwidow
+
+priv const BGRA: u32 = 87
+priv const HALF_FLOAT: u32 = 10
+
+priv fn iid_texture() -> Guid { guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c) }
+
+/// A graphics card with displays on it.
+@derive(Copy)
+pub struct Card { adapter: u64 = 0, device: u64 = 0, context: u64 = 0, id: u64 = 0 }
+
+pub fn Card.drop(mut c: Card) needs { Sys } {
+    com_drop(mut c.context)
+    com_drop(mut c.device)
+    com_drop(mut c.adapter)
+}
+
+/// Where the readable copy of a display's picture is.
+@derive(Copy, Eq)
+pub enum Copying { No, OnItsWay, Here }
+
+/// One display and what it takes to freeze it.
+pub struct Screen {
+    rect: Area,
+    name: [u16; 32],
+    card: u64,
+    output: u64,
+    turned: bool = false,
+    /// Windows' display scale, 1 for 100%.
+    scale: f32 = 1.0,
+    duplication: u64 = 0,
+    /// The connection has handed over a picture.
+    seen: bool = false,
+    /// And one that was not empty: its pictures need no second look.
+    proven: bool = false,
+    /// The display really is black, GDI says so too.
+    black: bool = false,
+    /// Where normal white is while HDR is on, 0 without HDR.
+    white: f32 = 0.0,
+    /// The connection was made for HDR.
+    floats: bool = false,
+    /// From one refresh of the display to the next, in nanoseconds.
+    refresh: u64 = 16_700_000,
+    /// Between captures one picture is kept from Windows (see `Freezer.mind`), or was given back
+    /// a moment ago to see what comes next.
+    held: bool = false,
+    asked: bool = false,
+    /// When the connection was last asked, when it will be again, and how long that was put off.
+    looked: u64 = 0,
+    /// How long Windows took to hand over the last picture (for timing).
+    took: u64 = 0,
+    look_at: u64 = 0,
+    pause: u64 = 0,
+    /// Every HDR value as an ordinary one, once this capture needs it.
+    table: Vec<u8> = [],
+    /// This picture is not in the layer: the capture tools draw it themselves, from memory.
+    flat: bool = false,
+    /// What Windows handed over, held until it has been copied for reading as well.
+    frame: u64 = 0,
+    // Its place in the layer under the capture tools.
+    visual: u64 = 0,
+    surface: u64 = 0,
+    surface_format: u32 = 0,
+    /// With "Faster freeze": its pictures go into the buffer kept on the card (`Freezer.chain`).
+    chained: bool = false,
+    /// This capture's picture is in there, and not in a surface of its own.
+    shown: bool = false,
+    /// Its pictures didn't go in: it is not tried again.
+    unfit: bool = false,
+    // The copy the processor can read: on the card's side, or taken with GDI.
+    staging: u64 = 0,
+    /// It shows the newest picture this connection handed over.
+    current: bool = false,
+    /// And this capture uses it once more, as nothing has changed since.
+    again: bool = false,
+    /// Why the connection had to be made anew for this capture (Windows' error), or 0.
+    lost: i32 = 0,
+    format: u32 = 0,
+    map: Mapped = Mapped {},
+    copying: Copying = .No,
+    memory_dc: u64 = 0,
+    memory: u64 = 0,
+    memory_bits: u64 = 0,
+    /// The pixels came from GDI.
+    plain: bool = false,
+}
+
+pub struct Freezer {
+    cards: Vec<Card> = [],
+    screens: Vec<Screen> = [],
+    bounds: Area = Area {},
+    // The layer under the capture tools, drawn by the first card.
+    compositor: u64 = 0,
+    target: u64 = 0,
+    root: u64 = 0,
+    /// For tests: a made-up desktop instead of the real one.
+    fake: bool = false,
+    /// No picture is ever held back, whatever a display shows: the newest one always lies ready,
+    /// and Windows copies every one of a game's for that.
+    flow: bool = false,
+    /// "Faster freeze": a picture buffer for the displays is kept on the card.
+    swift: bool = false,
+    /// That buffer (see win/chain_win.c), the visual it is the content of for good, and the part
+    /// of the desktop it spans. 0 without.
+    chain: u64 = 0,
+    chain_visual: u64 = 0,
+    chain_box: Area = Area {},
+    /// This card can't have one.
+    unfit: bool = false,
+    /// Layer pictures as large as a display were made with this layer device.
+    pooled: bool = false,
+    /// The window the layers are in.
+    window: u64 = 0,
+    /// When every display's picture was ours (for timing): nothing that happens on the screen
+    /// after that changes the capture.
+    taken: u64 = 0,
+    /// A cloaked window to uncloak beside the rest of a capture, once the pictures are ours: not
+    /// before, or it could be in one of them. 0 for none.
+    reveal: u64 = 0,
+    /// No display is looked at before then, so none is held anew: the keys before a shortcut
+    /// are down, and the capture is probably about to come.
+    nigh: u64 = 0,
+    /// When the steps of the last `grab` were done (for timing): pictures given back, each display
+    /// frozen, the cards told, the layer told.
+    steps: [u64; 4] = [0; 4],
+}
+
+/// Finds the displays and connects to them.
+pub fn Freezer.open() -> Freezer needs { Sys } { find_displays([]) }
+
+/// The same again, after displays came, went or changed. The devices stay: making one takes a
+/// quarter of a second, and the windows go on using the old one.
+pub fn Freezer.reopen(mut f: Freezer) needs { Sys } {
+    f.part()
+    let fake = f.fake
+    let swift = f.swift
+    f = find_displays(f.cards.clone())
+    f.fake = fake
+    f.swift = swift
+}
+
+/// Takes in how large Windows shows things on every display now. True when that has changed.
+pub fn Freezer.rescale(mut f: Freezer) -> bool needs { Sys } {
+    let other = false
+    for i in 0..f.screens.len() {
+        let z = display_at(.Some(f.screens[i].rect.mid())).scale
+        if z == f.screens[i].scale { continue }
+        f.screens[i].scale = z
+        other = true
+    }
+    other
+}
+
+/// `had` are the cards known so far; those without a display any more are let go of.
+priv fn find_displays(had: Vec<Card>) -> Freezer needs { Sys } {
+    let left = had.clone()
+    let f = Freezer {}
+    let factory: u64 = 0
+    if Win.dxgi_factory(guid(0x770aae78, 0xf26f, 0x4dba, 0xa829253c83d1b387), mut factory) < 0 { return f }
+    let a: u32 = 0
+    loop {
+        let adapter: u64 = 0
+        if Com.com_enum(vt(factory, 12), factory, a, mut adapter) < 0 { break }
+        a += 1
+        let card = Card {}
+        // The card keeps the adapter once it has a display.
+        let kept = false
+        let o: u32 = 0
+        loop {
+            let output: u64 = 0
+            if Com.com_enum(vt(adapter, 7), adapter, o, mut output) < 0 { break }
+            o += 1
+            let d = OutputDesc {}
+            let _ = Com.com_output_desc(vt(output, 7), output, mut d)
+            if d.attached == 0 {
+                com_drop(mut output)
+                continue
+            }
+            if !kept {
+                card = open_card(adapter, mut left)
+                f.cards.push(card)
+                kept = true
+            }
+            let s = Screen { rect: d.desk.area(), name: d.device, card: f.cards.len() - 1, output, turned: d.rotation > 1 }
+            for h in hdr_screens() { if h.name == s.name { s.white = h.white } }
+            let dpi: u32 = 96
+            let same: u32 = 96
+            if Win.dpi_monitor(d.monitor, 0, mut dpi, mut same) >= 0 { s.scale = dpi.to_f32() / 96.0 }
+            s.connect(card)
+            f.bounds = f.bounds.around(s.rect)
+            f.screens.push(s)
+        }
+        if !kept { com_drop(mut adapter) }
+    }
+    com_drop(mut factory)
+    for i in 0..left.len() { left[i].drop() }
+    // One device for the capture and the windows: a second one costs a lot of memory.
+    if f.cards.len() > 0 && f.cards[0].device != 0 { Win.lend_device(f.cards[0].device) }
+    // A game keeps the card busy; the copies of a capture go first.
+    if Win.gpu_priority(Win.me(), 4) < 0 { let _ = Win.gpu_priority(Win.me(), 3) }
+    f
+}
+
+priv fn open_card(adapter: u64, mut left: Vec<Card>) -> Card needs { Sys } {
+    let d = AdapterDesc {}
+    let _ = Com.com_adapter_desc(vt(adapter, 8), adapter, mut d)
+    for i in 0..left.len() {
+        // One that was lost (new driver, card reset) is of no use any more.
+        if left[i].id != d.id || left[i].device == 0 || Com.com0(vt(left[i].device, 39), left[i].device) != 0 { continue }
+        let c = left[i]
+        let old = c.adapter
+        com_drop(mut old)
+        c.adapter = adapter
+        left[i] = Card {}
+        return c
+    }
+    let c = Card { adapter, id: d.id }
+    let level: u32 = 0
+    if Win.d3d11_device(adapter, 0, 0, 0x20, 0, 0, 7, mut c.device, mut level, mut c.context) < 0 { return Card { adapter, id: d.id } }
+    c
+}
+
+/// Puts a layer for the frozen picture under everything the library draws in `window`, which
+/// covers all of `bounds`.
+pub fn Freezer.attach(mut f: Freezer, window: u64) -> bool needs { Sys } {
+    if f.cards.len() == 0 || f.cards[0].device == 0 { return false }
+    f.window = window
+    f.pooled = false
+    let dxgi = com_as(f.cards[0].device, guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c))
+    let made = Win.compositor(dxgi, guid(0xC37EA93A, 0xE7AA, 0x450D, 0xB16F9746CB0407F3), mut f.compositor)
+    com_drop(mut dxgi)
+    if made < 0 { return false }
+    let c = f.compositor
+    if Com.com_target(vt(c, 6), c, window, 0, mut f.target) < 0 { return false }
+    if Com.com_out(vt(c, 7), c, mut f.root) < 0 { return false }
+    for i in 0..f.screens.len() {
+        let v: u64 = 0
+        if Com.com_out(vt(c, 7), c, mut v) < 0 { return false }
+        let r = f.screens[i].rect
+        let _ = Com.com_f32(vt(v, 4), v, (r.x - f.bounds.x).to_f32())
+        let _ = Com.com_f32(vt(v, 6), v, (r.y - f.bounds.y).to_f32())
+        let _ = Com.com_add(vt(f.root, 16), f.root, v, 1, 0)
+        f.screens[i].visual = v
+    }
+    let _ = Com.com_u64(vt(f.target, 3), f.target, f.root)
+    Com.com0(vt(c, 3), c) >= 0
+}
+
+/// Asks Windows for this display's pictures, afresh.
+pub fn Screen.connect(mut s: Screen, card: Card) needs { Sys } {
+    com_drop(mut s.duplication)
+    s.held = false
+    s.asked = false
+    s.looked = std.perf.now_ns()
+    s.seen = false
+    s.proven = false
+    s.black = false
+    s.current = false
+    if card.device == 0 || s.turned { return }
+    let out5 = com_as(s.output, guid(0x80A07424, 0xAB52, 0x42EB, 0x833C0C42FD282D98))
+    if out5 != 0 {
+        s.floats = s.white > 0.0
+        let format = if s.floats { HALF_FLOAT } else { BGRA }
+        let hr = Com.com_dup1(vt(out5, 26), out5, card.device, 0, 1, mut format, mut s.duplication)
+        com_drop(mut out5)
+        if hr >= 0 {
+            s.time_refresh()
+            return
+        }
+        s.duplication = 0
+    }
+    let out1 = com_as(s.output, guid(0x00cddea8, 0x939b, 0x4b83, 0xa340a685226666cc))
+    if out1 != 0 {
+        if Com.com_dup(vt(out1, 22), out1, card.device, mut s.duplication) < 0 { s.duplication = 0 } else { s.time_refresh() }
+        com_drop(mut out1)
+    }
+}
+
+priv fn Screen.time_refresh(mut s: Screen) needs { Sys } {
+    let d = DuplDesc {}
+    Com.com_dupl_desc(vt(s.duplication, 7), s.duplication, mut d)
+    // Anything from 20 to 500 Hz; a strange answer counts as 60.
+    s.refresh = if d.num > 0 && d.den > 0 { std.num.clamp<u64>(SECOND * d.den.to_u64() / d.num.to_u64(), 2_000_000, 50_000_000) } else { 16_700_000 }
+}
+
+priv const NOTHING_NEW: i32 = -2005270489
+priv const SECOND: u64 = 1_000_000_000
+
+/// The newest picture of this display as a texture, or 0; then it also says whether the display
+/// simply hasn't changed since the last one. `hand_back` follows when the texture is used.
+priv fn next_frame(mut s: Screen, wait: u32) -> (u64, bool) needs { Sys } {
+    let until = std.perf.now_ns() + wait.to_u64() * 1_000_000
+    s.looked = std.perf.now_ns()
+    loop {
+        let info = FrameInfo {}
+        let frame: u64 = 0
+        let r = Com.com_acquire(vt(s.duplication, 8), s.duplication, wait, mut info, mut frame)
+        if r < 0 {
+            s.lost = r
+            return (0, r == NOTHING_NEW)
+        }
+        // A new connection can start with word of the pointer alone; its picture is black until
+        // the first real one comes.
+        if s.seen || info.present != 0 {
+            let tex = com_as(frame, iid_texture())
+            com_drop(mut frame)
+            s.seen = true
+            return (tex, false)
+        }
+        com_drop(mut frame)
+        hand_back(s)
+        if std.perf.now_ns() >= until { return (0, false) }
+    }
+}
+
+priv fn hand_back(s: Screen) needs { Sys } { let _ = Com.com0(vt(s.duplication, 14), s.duplication) }
+
+/// First half of freezing a display: what it shows this moment is taken from Windows. From then
+/// on the picture is ours, whatever the display does. `lay` and `follow` have to come after.
+priv fn Screen.take(mut s: Screen, card: Card) -> bool needs { Sys } {
+    if s.turned || card.device == 0 { return false }
+    if s.duplication == 0 || s.floats != (s.white > 0.0) { s.connect(card) }
+    if s.duplication == 0 { return false }
+    s.again = false
+    // After a picture was held, the next one comes with the display's next refresh.
+    let wait: u32 = if s.asked { (s.refresh * 3 / 2 / 1_000_000).to_u32() + 1 } else { 0 }
+    s.asked = false
+    let t0 = std.perf.now_ns()
+    // Asking without waiting first: when the picture is there already, that is much the quicker.
+    let got = next_frame(mut s, 0)
+    if got.0 == 0 && got.1 && wait > 0 { got = next_frame(mut s, wait) }
+    s.took = std.perf.now_ns() - t0
+    if got.0 == 0 && got.1 && s.current && s.staging != 0 {
+        // Nothing has changed since the last capture: its picture will do.
+        s.again = true
+        s.lost = 0
+        return true
+    }
+    if got.0 == 0 {
+        // Windows ended the connection because the desktop is presented another way now, or the
+        // last picture is gone. A new connection starts with the whole picture.
+        let black = got.1 && s.black
+        s.connect(card)
+        s.black = black
+        if s.duplication == 0 { return false }
+        got = next_frame(mut s, 60)
+    }
+    if got.0 == 0 { return false }
+    s.frame = got.0
+    true
+}
+
+/// Second half: the picture goes under the capture tools.
+priv fn Screen.lay(mut s: Screen, card: Card, compositor: u64, chain: u64, box: Area) -> bool needs { Sys } {
+    // Only the card that draws the layer can copy straight into it.
+    if s.card != 0 || compositor == 0 {
+        s.flat = true
+        return true
+    }
+    let tex = if s.again { s.staging } else { s.frame }
+    if s.chained && chain != 0 {
+        if Proc.chain_part(chain, tex, (s.rect.x - box.x).to_u32(), (s.rect.y - box.y).to_u32()) >= 0 {
+            s.shown = true
+            return true
+        }
+        // Not this picture (it is of another size or kind now): the ordinary way, from here on.
+        s.chained = false
+        s.unfit = true
+    }
+    if into_layer(mut s, card, compositor, tex) { return true }
+    if !s.again {
+        com_drop(mut s.frame)
+        hand_back(s)
+    }
+    s.again = false
+    false
+}
+
+/// A picture of this size and kind to draw into, with the place to draw at.
+priv fn begin(mut s: Screen, compositor: u64, w: u32, h: u32, format: u32, mut at: Point) -> u64 needs { Sys } {
+    if s.surface != 0 && s.surface_format != format { com_drop(mut s.surface) }
+    if s.surface == 0 {
+        if Com.com_surface(vt(compositor, 8), compositor, w, h, format, 3, mut s.surface) < 0 {
+            s.surface = 0
+            return 0
+        }
+        s.surface_format = format
+    }
+    let to: u64 = 0
+    if Com.com_begin_draw(vt(s.surface, 3), s.surface, 0, iid_texture(), mut to, mut at) < 0 { 0 } else { to }
+}
+
+priv fn end(s: Screen) needs { Sys } {
+    let _ = Com.com0(vt(s.surface, 4), s.surface)
+    let _ = Com.com_u64(vt(s.visual, 15), s.visual, s.surface)
+}
+
+priv fn into_layer(mut s: Screen, card: Card, compositor: u64, tex: u64) -> bool needs { Sys } {
+    let d = TexDesc {}
+    Com.com_tex_desc(vt(tex, 10), tex, mut d)
+    let at = Point {}
+    let to = begin(mut s, compositor, d.width, d.height, d.format, mut at)
+    if to == 0 { return false }
+    Com.com_copy_part(vt(card.context, 46), card.context, to, 0, at.x.to_u32(), at.y.to_u32(), 0, tex, 0, 0)
+    com_drop(mut to)
+    end(s)
+    true
+}
+
+/// Starts the copy for reading and gives Windows its picture back.
+pub fn Screen.follow(mut s: Screen, card: Card) needs { Sys } {
+    if s.again {
+        s.again = false
+        s.copying = .OnItsWay
+        return
+    }
+    if s.frame == 0 { return }
+    let d = TexDesc {}
+    Com.com_tex_desc(vt(s.frame, 10), s.frame, mut d)
+    if s.staging != 0 && s.format != d.format { com_drop(mut s.staging) }
+    s.format = d.format
+    if s.staging == 0 {
+        let td = TexDesc { width: d.width, height: d.height, format: d.format, usage: 3, cpu: 0x20000 }
+        if Com.com_tex(vt(card.device, 5), card.device, td, 0, mut s.staging) < 0 { s.staging = 0 }
+    }
+    if s.staging != 0 {
+        Com.com_copy(vt(card.context, 47), card.context, s.staging, s.frame)
+        s.copying = .OnItsWay
+        s.current = true
+    }
+    com_drop(mut s.frame)
+    hand_back(s)
+}
+
+/// How often a display has to change in a second to count as moving all the time. A film stays
+/// below: copying 24 pictures a second costs next to nothing, and a capture needn't wait for one.
+priv const MOVING: u64 = 45
+/// The first look after a capture, the longest pause between two on a display with little going
+/// on, and the pause while a picture is held.
+priv const LOOK_FIRST: u64 = 2_000_000_000
+priv const LOOK_LAST: u64 = 30_000_000_000
+priv const LOOK_HELD: u64 = 3_000_000_000
+
+/// What to do with a connection after a look at it.
+@derive(Copy, Eq, Show)
+pub enum Care {
+    /// Nothing was used up; all stays as it is.
+    Leave
+    /// The display is in motion: keep what came.
+    Hold
+    /// The picture that lay ready is used up: a fresh connection has a whole one again.
+    Renew
+}
+
+/// Decides that: `changes` of the display came in `span` nanoseconds; `fresh` says that a
+/// picture came with this look, `asked` that a held one was given back for it.
+pub fn care_for(changes: u64, span: u64, fresh: bool, asked: bool) -> Care {
+    if fresh && changes * SECOND >= MOVING * std.num.max<u64>(span, 1) { return .Hold }
+    if fresh || asked { .Renew } else { .Leave }
+}
+
+/// Looks after the connections while there is nothing to capture. As long as nobody holds one
+/// of its pictures, Windows copies every change of a display for us. On a quiet desktop that is
+/// nothing, but a game or a film would cost the graphics card a copy of every picture, all day.
+/// There one picture is held, which puts an end to it; the next capture gives it back and waits
+/// for one refresh of the display. Gives the time of the next look.
+pub fn Freezer.mind(mut f: Freezer, now: u64) -> u64 needs { Sys } {
+    if f.flow {
+        // Nothing to look for: whatever the displays show, nothing is held.
+        f.release()
+        return 0
+    }
+    let next: u64 = 0
+    for i in 0..f.screens.len() {
+        if f.screens[i].duplication == 0 || f.screens[i].frame != 0 || !(f.screens[i].copying is .No) { continue }
+        if f.screens[i].look_at == 0 { f.screens[i].look_at = now + LOOK_FIRST }
+        if now >= f.screens[i].look_at && now >= f.nigh { f.screens[i].look(f.cards[f.screens[i].card], now) }
+        let at = std.num.max<u64>(f.screens[i].look_at, f.nigh)
+        next = if next == 0 { at } else { std.num.min<u64>(next, at) }
+    }
+    next
+}
+
+priv fn Screen.look(mut s: Screen, card: Card, now: u64) needs { Sys } {
+    if s.held {
+        s.give_back()
+        s.look_at = now + s.refresh * 2 + 2_000_000
+        return
+    }
+    let info = FrameInfo {}
+    let frame: u64 = 0
+    let r = Com.com_acquire(vt(s.duplication, 8), s.duplication, 0, mut info, mut frame)
+    if r >= 0 { com_drop(mut frame) }
+    let span = now - std.num.min<u64>(s.looked, now)
+    let what: Care = if r < 0 && r != NOTHING_NEW { .Renew } else { care_for(info.accumulated.to_u64(), span, r >= 0 && info.present != 0, s.asked) }
+    s.looked = now
+    s.asked = false
+    if what == .Hold {
+        s.held = true
+        s.seen = true
+        s.current = false
+        s.pause = 0
+        s.look_at = now + LOOK_HELD
+        return
+    }
+    if r >= 0 { hand_back(s) }
+    if what == .Renew {
+        let black = s.black
+        s.connect(card)
+        s.black = black
+    }
+    s.pause = std.num.clamp<u64>(s.pause * 2, LOOK_FIRST, LOOK_LAST)
+    s.look_at = now + s.pause
+}
+
+/// Gives every held picture back: the displays' next ones are on their way from then on.
+pub fn Freezer.release(mut f: Freezer) needs { Sys } {
+    for i in 0..f.screens.len() { f.screens[i].give_back() }
+}
+
+/// Gives a held picture back, for a newer one.
+priv fn Screen.give_back(mut s: Screen) needs { Sys } {
+    if !s.held { return }
+    hand_back(s)
+    s.held = false
+    s.asked = true
+}
+
+/// A game or a film is on a display and no capture is in sight: nothing of ours should lie over
+/// it, not even unseen.
+pub fn Freezer.shy(f: Freezer) -> bool { !f.flow && f.holding() }
+
+/// A picture of some display is held back (a game or a film is on it): the next capture would
+/// have to wait for that display's next picture.
+pub fn Freezer.holding(f: Freezer) -> bool {
+    for s in f.screens { if s.held || s.asked { return true } }
+    false
+}
+
+/// How many pictures each display has shown since the last one was taken here, for measuring.
+pub fn Freezer.tally(mut f: Freezer, wait: u32) -> Vec<u32> needs { Sys } {
+    let out: Vec<u32> = []
+    for i in 0..f.screens.len() {
+        if f.screens[i].duplication == 0 {
+            out.push(0)
+            continue
+        }
+        if f.screens[i].held {
+            hand_back(f.screens[i])
+            f.screens[i].held = false
+        }
+        let info = FrameInfo {}
+        let frame: u64 = 0
+        let r = Com.com_acquire(vt(f.screens[i].duplication, 8), f.screens[i].duplication, wait, mut info, mut frame)
+        if r >= 0 {
+            com_drop(mut frame)
+            hand_back(f.screens[i])
+        }
+        out.push(if r >= 0 { info.accumulated } else { 0 })
+    }
+    out
+}
+
+/// Holds a picture of every display as if there were a game on it, for timing.
+pub fn Freezer.hold(mut f: Freezer) needs { Sys } {
+    for i in 0..f.screens.len() {
+        if f.screens[i].duplication == 0 { continue }
+        let got = next_frame(mut f.screens[i], 100)
+        if got.0 == 0 { continue }
+        let tex = got.0
+        com_drop(mut tex)
+        f.screens[i].held = true
+        f.screens[i].current = false
+    }
+}
+
+/// Connects to the displays afresh: after a sign-in the old connections are gone, and a new one
+/// takes longer than a capture should.
+pub fn Freezer.reconnect(mut f: Freezer) needs { Sys } {
+    for i in 0..f.screens.len() { if f.screens[i].copying is .No && f.screens[i].frame == 0 { f.screens[i].connect(f.cards[f.screens[i].card]) } }
+}
+
+/// Whether every display's picture goes into the layer under the window, none into the window.
+pub fn Freezer.layered(f: Freezer) -> bool {
+    if f.compositor == 0 { return false }
+    for s in f.screens { if s.card != 0 { return false } }
+    true
+}
+
+/// Freezes every display. When this returns the layer holds the picture and Windows has been
+/// told; displays marked `flat` are in memory instead. False when nothing could be read. What
+/// is needed for reading comes with `follow`, after the capture tools have been shown.
+pub fn Freezer.grab(mut f: Freezer) -> bool needs { Sys } {
+    if f.fake {
+        for i in 0..f.screens.len() { f.screens[i].grab_fake() }
+        return f.screens.len() > 0
+    }
+    // All at once: they then wait for their next picture together.
+    for i in 0..f.screens.len() { f.screens[i].give_back() }
+    f.steps[0] = std.perf.now_ns()
+    let some = false
+    let flat = false
+    // Every display's picture is taken before any is put in: taking one is a sixth of the work,
+    // so they are all ours, and of the same moment, as early as can be. (Asking the displays on
+    // threads of their own, all at once, was tried: that took longer.)
+    let took: Vec<bool> = []
+    for i in 0..f.screens.len() {
+        f.screens[i].shown = false
+        f.screens[i].flat = false
+        f.screens[i].lost = 0
+        f.screens[i].table = []
+        took.push(f.screens[i].take(f.cards[f.screens[i].card]))
+    }
+    f.taken = std.perf.now_ns()
+    if f.reveal != 0 { Proc.beside_uncloak(f.reveal) }
+    for i in 0..f.screens.len() {
+        if (took[i] && f.screens[i].lay(f.cards[f.screens[i].card], f.compositor, f.chain, f.chain_box)) || f.screens[i].grab_plain() { some = true }
+        if f.screens[i].flat { flat = true }
+    }
+    // The kept buffer shows all that was put into it, at once.
+    let kept = false
+    for s in f.screens { if s.shown { kept = true } }
+    if kept && Proc.chain_show(f.chain) < 0 {
+        // It is lost: those pictures go the ordinary way after all, and it is not tried again.
+        for i in 0..f.screens.len() {
+            if !f.screens[i].shown { continue }
+            f.screens[i].shown = false
+            let _ = into_layer(mut f.screens[i], f.cards[0], f.compositor, if f.screens[i].again { f.screens[i].staging } else { f.screens[i].frame })
+        }
+        f.unfit = true
+        f.unchain()
+    }
+    f.steps[1] = std.perf.now_ns()
+    // With every picture in the kept buffer neither the card nor the layer has to be told more.
+    let told = true
+    for s in f.screens { if !s.shown { told = false } }
+    if !told { f.pooled = true }
+    if !told { f.flush() }
+    f.steps[2] = std.perf.now_ns()
+    if !told { f.commit() }
+    f.steps[3] = std.perf.now_ns()
+    if flat {
+        f.follow()
+        f.ready_flat()
+    }
+    some
+}
+
+/// Second half of a capture: the copies the processor reads from set out on their way.
+pub fn Freezer.follow(mut f: Freezer) needs { Sys } {
+    for i in 0..f.screens.len() { f.screens[i].follow(f.cards[f.screens[i].card]) }
+    f.flush()
+    // Asking takes longer than freezing, so it comes now: the picture was taken with the display's
+    // light as it is, and only reading it needs the level. Turning HDR on or off ends the
+    // connection, and what is known by then goes for the next one.
+    let hdr = hdr_screens()
+    for i in 0..f.screens.len() {
+        let white: f32 = 0.0
+        for h in hdr { if h.name == f.screens[i].name { white = h.white } }
+        f.screens[i].white = white
+    }
+}
+
+/// Has the cards start on what they were given.
+priv fn Freezer.flush(f: Freezer) needs { Sys } {
+    for c in f.cards { if c.context != 0 { Com.com_void(vt(c.context, 111), c.context) } }
+}
+
+pub fn Freezer.commit(f: Freezer) needs { Sys } {
+    if f.compositor != 0 { let _ = Com.com0(vt(f.compositor, 3), f.compositor) }
+}
+
+/// True once the pixels of every display can be read; `wait` stays until they can.
+pub fn Freezer.pixels(mut f: Freezer, wait: bool) -> bool needs { Sys } {
+    let all = true
+    for i in 0..f.screens.len() {
+        if !(f.screens[i].copying is .OnItsWay) { continue }
+        let ctx = f.cards[f.screens[i].card].context
+        let m = Mapped {}
+        if Com.com_map(vt(ctx, 14), ctx, f.screens[i].staging, 0, 1, if wait { 0 } else { 0x100000 }, mut m) >= 0 {
+            f.screens[i].map = m
+            f.screens[i].copying = .Here
+        } else {
+            all = false
+        }
+    }
+    all
+}
+
+/// Lets go of the frozen picture, once its window is hidden. The layer is left empty: should
+/// Windows show the window a moment before the next picture is there, the desktop comes through
+/// instead of an old screenshot.
+pub fn Freezer.thaw(mut f: Freezer) needs { Sys } {
+    let plain = false
+    let kept = false
+    for i in 0..f.screens.len() {
+        let ctx = f.cards[f.screens[i].card].context
+        if f.screens[i].copying is .Here && !f.screens[i].plain { Com.com_unmap(vt(ctx, 15), ctx, f.screens[i].staging, 0) }
+        if f.screens[i].frame != 0 {
+            com_drop(mut f.screens[i].frame)
+            hand_back(f.screens[i])
+        }
+        f.screens[i].copying = .No
+        f.screens[i].pause = 0
+        f.screens[i].look_at = 0
+        f.screens[i].plain = false
+        f.screens[i].map = Mapped {}
+        if f.screens[i].shown {
+            f.screens[i].shown = false
+            kept = true
+            continue
+        }
+        plain = true
+        if f.screens[i].visual != 0 { let _ = Com.com_u64(vt(f.screens[i].visual, 15), f.screens[i].visual, 0) }
+        com_drop(mut f.screens[i].surface)
+    }
+    // The kept buffer shows nothing again, and stays where it is.
+    if kept && f.chain != 0 { let _ = Proc.chain_blank(f.chain) }
+    if plain { f.commit() }
+}
+
+/// The kept buffer presents nothing once more. For after the window is back where it waits:
+/// the first Present after that takes a quarter of a millisecond longer, and this way it is not
+/// a capture's.
+pub fn Freezer.settle(f: Freezer) needs { Sys } {
+    if f.chain == 0 { return }
+    for s in f.screens { if s.shown || s.frame != 0 { return } }
+    let _ = Proc.chain_blank(f.chain)
+}
+
+/// Whether the memory of the layer pictures is only in the way: every display's picture goes
+/// into the kept buffer ("Faster freeze"), so no layer picture is made any more, but some were
+/// before the buffer was there.
+pub fn Freezer.spare(f: Freezer) -> bool {
+    if !f.pooled || f.fake || f.compositor == 0 || f.window == 0 || f.chain == 0 { return false }
+    for s in f.screens { if !s.chained { return false } }
+    true
+}
+
+/// Makes the layer device anew. Windows keeps the memory of the layer pictures with their
+/// device for as long as it lives, a display's worth for each, whatever is given back or asked
+/// of the card: a new device is the one way to have it back. A capture that makes such
+/// pictures again after this pays about a millisecond for it, once.
+/// Not in the middle of a capture. True when it was done.
+pub fn Freezer.repool(mut f: Freezer) -> bool needs { Sys } {
+    if f.fake || f.compositor == 0 || f.window == 0 { return false }
+    for s in f.screens { if s.frame != 0 || !(s.copying is .No) || s.shown || s.surface != 0 { return false } }
+    // The kept buffer itself stays: only its place among the layers goes with the device.
+    if f.chain_visual != 0 {
+        let _ = Com.com_u64(vt(f.chain_visual, 15), f.chain_visual, 0)
+        if f.root != 0 { let _ = Com.com_u64(vt(f.root, 17), f.root, f.chain_visual) }
+        com_drop(mut f.chain_visual)
+    }
+    for i in 0..f.screens.len() {
+        if f.screens[i].visual != 0 { let _ = Com.com_u64(vt(f.screens[i].visual, 15), f.screens[i].visual, 0) }
+        com_drop(mut f.screens[i].visual)
+    }
+    if f.target != 0 { let _ = Com.com_u64(vt(f.target, 3), f.target, 0) }
+    f.commit()
+    com_drop(mut f.root)
+    com_drop(mut f.target)
+    com_drop(mut f.compositor)
+    // A window has one such place: Windows may need a moment until the old one is gone.
+    let on = false
+    for n in 0u32..6u32 {
+        if f.attach(f.window) {
+            on = true
+            break
+        }
+        for i in 0..f.screens.len() { com_drop(mut f.screens[i].visual) }
+        com_drop(mut f.root)
+        com_drop(mut f.target)
+        com_drop(mut f.compositor)
+        Win.sleep(2 + n * 4)
+    }
+    if !on {
+        f.unchain()
+        return false
+    }
+    if f.chain != 0 {
+        let c = f.compositor
+        let v: u64 = 0
+        if Com.com_out(vt(c, 7), c, mut v) < 0 || v == 0 {
+            f.unchain()
+        } else {
+            let _ = Com.com_f32(vt(v, 4), v, (f.chain_box.x - f.bounds.x).to_f32())
+            let _ = Com.com_f32(vt(v, 6), v, (f.chain_box.y - f.bounds.y).to_f32())
+            let _ = Com.com_add(vt(f.root, 16), f.root, v, 1, 0)
+            let _ = Com.com_u64(vt(v, 15), v, Proc.chain_content(f.chain))
+            f.chain_visual = v
+        }
+        f.commit()
+    }
+    true
+}
+
+/// Lets go of the kept buffer. The layer has to be told afterwards.
+pub fn Freezer.unchain(mut f: Freezer) needs { Sys } {
+    for i in 0..f.screens.len() {
+        f.screens[i].chained = false
+        f.screens[i].shown = false
+    }
+    if f.chain_visual != 0 {
+        let _ = Com.com_u64(vt(f.chain_visual, 15), f.chain_visual, 0)
+        if f.root != 0 { let _ = Com.com_u64(vt(f.root, 17), f.root, f.chain_visual) }
+        com_drop(mut f.chain_visual)
+    }
+    if f.chain != 0 { Proc.chain_drop(f.chain) }
+    f.chain = 0
+    f.chain_box = Area {}
+}
+
+/// With "Faster freeze" a picture buffer for the displays is kept on the card; without, it is
+/// let go of. Nothing happens in the middle of a capture, or when all is as it should be.
+pub fn Freezer.prime(mut f: Freezer) needs { Sys } {
+    if f.fake || f.compositor == 0 || f.root == 0 || f.cards.len() == 0 || f.cards[0].device == 0 { return }
+    for s in f.screens { if s.frame != 0 || !(s.copying is .No) || s.shown { return } }
+    // Not another card's displays, turned ones, or HDR: their pictures need more done.
+    let fits: Vec<bool> = []
+    let some = false
+    let same = true
+    let l: i32 = 0
+    let t: i32 = 0
+    let r: i32 = 0
+    let b: i32 = 0
+    for s in f.screens {
+        let fit = f.swift && !f.unfit && !s.unfit && s.card == 0 && s.visual != 0 && !s.turned && !s.floats && s.white == 0.0
+        fits.push(fit)
+        if fit != s.chained { same = false }
+        if !fit { continue }
+        l = if some { std.num.min<i32>(l, s.rect.x) } else { s.rect.x }
+        t = if some { std.num.min<i32>(t, s.rect.y) } else { s.rect.y }
+        r = if some { std.num.max<i32>(r, s.rect.x + s.rect.w) } else { s.rect.x + s.rect.w }
+        b = if some { std.num.max<i32>(b, s.rect.y + s.rect.h) } else { s.rect.y + s.rect.h }
+        some = true
+    }
+    // One buffer spans them all, and a card makes none larger than this.
+    if some && (r - l > 16384 || b - t > 16384) {
+        some = false
+        for i in 0..fits.len() {
+            if f.screens[i].chained { same = false }
+            fits[i] = false
+        }
+    }
+    if same && some == (f.chain != 0) { return }
+    f.unchain()
+    if some {
+        let c = f.compositor
+        let made = Proc.chain_make(f.cards[0].device, f.cards[0].context, (r - l).to_u32(), (b - t).to_u32())
+        let v: u64 = 0
+        if made == 0 || Com.com_out(vt(c, 7), c, mut v) < 0 || v == 0 {
+            if made != 0 { Proc.chain_drop(made) }
+            f.unfit = true
+        } else {
+            let _ = Com.com_f32(vt(v, 4), v, (l - f.bounds.x).to_f32())
+            let _ = Com.com_f32(vt(v, 6), v, (t - f.bounds.y).to_f32())
+            let _ = Com.com_add(vt(f.root, 16), f.root, v, 1, 0)
+            let _ = Com.com_u64(vt(v, 15), v, Proc.chain_content(made))
+            f.chain = made
+            f.chain_visual = v
+            f.chain_box = Area { x: l, y: t, w: r - l, h: b - t }
+            for i in 0..f.screens.len() {
+                f.screens[i].chained = fits[i]
+                if !fits[i] { continue }
+                // Whatever the ordinary way left there goes.
+                if f.screens[i].visual != 0 { let _ = Com.com_u64(vt(f.screens[i].visual, 15), f.screens[i].visual, 0) }
+                com_drop(mut f.screens[i].surface)
+            }
+        }
+    }
+    f.commit()
+}
+
+/// Goes through what a capture does with a small picture in place of the displays', so that
+/// Windows has all of it in the RAM again after it was given back. The displays' own pictures
+/// stay where they are, ready and unused, and it takes a millisecond: it can never be in a
+/// capture's way.
+pub fn Freezer.limber(mut f: Freezer) needs { Sys } {
+    if f.fake || f.compositor == 0 { return }
+    // The thread that works beside a capture is there, and has run once.
+    Proc.beside_ready()
+    f.prime()
+    if f.chain != 0 {
+        let busy = false
+        for s in f.screens { if s.shown || s.frame != 0 { busy = true } }
+        if !busy { Proc.chain_warm(f.chain) }
+    }
+    let some = false
+    for i in 0..f.screens.len() {
+        if f.screens[i].chained { continue }
+        if f.screens[i].card != 0 || f.screens[i].visual == 0 || f.screens[i].surface != 0 || f.screens[i].frame != 0 || !(f.screens[i].copying is .No) { continue }
+        let card = f.cards[0]
+        if card.device == 0 { continue }
+        let format = if f.screens[i].format != 0 { f.screens[i].format } else if f.screens[i].floats { HALF_FLOAT } else { BGRA }
+        let small: u64 = 0
+        if Com.com_tex(vt(card.device, 5), card.device, TexDesc { width: 64, height: 64, format, bind: 8 }, 0, mut small) < 0 || small == 0 { continue }
+        if into_layer(mut f.screens[i], card, f.compositor, small) { some = true }
+        com_drop(mut small)
+    }
+    if !some { return }
+    f.flush()
+    f.commit()
+    for i in 0..f.screens.len() {
+        if f.screens[i].surface == 0 || f.screens[i].frame != 0 { continue }
+        if f.screens[i].visual != 0 { let _ = Com.com_u64(vt(f.screens[i].visual, 15), f.screens[i].visual, 0) }
+        com_drop(mut f.screens[i].surface)
+    }
+    f.commit()
+}
+
+/// Lets go of the readable copies kept to make the next capture quick. A display that doesn't
+/// change until then has nothing new to show, so it is connected afresh: that way its whole
+/// picture lies ready, and the capture needn't wait for it.
+pub fn Freezer.rest(mut f: Freezer) needs { Sys } {
+    for i in 0..f.screens.len() {
+        if !(f.screens[i].copying is .No) || f.screens[i].frame != 0 { continue }
+        f.screens[i].empty()
+    }
+    f.shrink()
+    f.renew()
+}
+
+/// Connects the displays whose picture was used up afresh, so that the whole of it lies ready.
+pub fn Freezer.renew(mut f: Freezer) needs { Sys } {
+    for i in 0..f.screens.len() {
+        if f.screens[i].held || f.screens[i].asked || f.screens[i].frame != 0 { continue }
+        let black = f.screens[i].black
+        f.screens[i].connect(f.cards[f.screens[i].card])
+        f.screens[i].black = black
+    }
+}
+
+/// Has the cards give back what is no longer used: they keep it until they are told.
+pub fn Freezer.shrink(f: Freezer) needs { Sys } {
+    for c in f.cards {
+        if c.context == 0 { continue }
+        Com.com_void(vt(c.context, 110), c.context)
+        Com.com_void(vt(c.context, 111), c.context)
+        let dxgi = com_as(c.device, guid(0x6007896c, 0x3244, 0x4afd, 0xbf18a6d3beda5023))
+        if dxgi != 0 {
+            Com.com_void(vt(dxgi, 17), dxgi)
+            com_drop(mut dxgi)
+        }
+    }
+}
+
+/// Lets go of the copies of this display's last picture.
+pub fn Screen.empty(mut s: Screen) needs { Sys } {
+    com_drop(mut s.staging)
+    s.current = false
+    s.table = []
+    if s.memory != 0 {
+        let _ = Win.delete_dc(s.memory_dc)
+        let _ = Win.delete_object(s.memory)
+        s.memory_dc = 0
+        s.memory = 0
+    }
+}
+
+test "a display in motion is held, a quiet one stays ready" {
+    // Nothing new since the last look.
+    assert care_for(0, 2 * SECOND, false, false) == Care.Leave
+    // A clock, a line of typing: what lay ready was used up by looking.
+    assert care_for(3, 2 * SECOND, true, false) == Care.Renew
+    assert care_for(29, 2 * SECOND, true, false) == Care.Renew
+    // A film with 24 pictures a second, games with 60 and 144.
+    assert care_for(48, 2 * SECOND, true, false) == Care.Renew
+    assert care_for(120, 2 * SECOND, true, false) == Care.Hold
+    assert care_for(1440, 10 * SECOND, true, true) == Care.Hold
+    // It ended while its last picture was held: that one is used up, too.
+    assert care_for(0, 10 * SECOND, false, true) == Care.Renew
+    assert care_for(4, 10 * SECOND, true, true) == Care.Renew
+    // No time at all has passed.
+    assert care_for(0, 0, false, false) == Care.Leave
+}

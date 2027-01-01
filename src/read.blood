@@ -1,0 +1,226 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Reading what was frozen, and freezing without the graphics card where that doesn't work.
+namespace bloodwidow
+
+/// Takes this display's picture the old way, through GDI. Slower (35 to 65 ms), but it works
+/// for turned displays and wherever the quick way doesn't.
+pub fn Screen.grab_plain(mut s: Screen) -> bool needs { Sys } {
+    let ok = s.look_plain()
+    if ok { s.from_memory() }
+    ok
+}
+
+/// GDI's picture of this display, in memory beside the other one.
+pub fn Screen.look_plain(mut s: Screen) -> bool needs { Sys } {
+    let w = s.rect.w
+    let h = s.rect.h
+    s.ready_memory()
+    let screen = Win.get_dc(0)
+    let ok = s.memory != 0 && Win.bitblt(s.memory_dc, 0, 0, w, h, screen, s.rect.x, s.rect.y, 0x00CC0020) != 0
+    let _ = Win.release_dc(0, screen)
+    if !ok { return false }
+    let _ = Win.gdi_flush()
+    // GDI leaves the fourth byte at 0; everything here expects 255.
+    let n = w.to_u64() * h.to_u64()
+    let i: u64 = 0
+    while i < n {
+        let p = std.ffi.MutPtr.from_raw<u32>(s.memory_bits + i * 4)
+        p.write(p.read() | 0xFF000000)
+        i += 1
+    }
+    true
+}
+
+/// Room for this display's picture in ordinary memory, where GDI can draw.
+priv fn Screen.ready_memory(mut s: Screen) needs { Sys } {
+    if s.memory != 0 { return }
+    let screen = Win.get_dc(0)
+    s.memory_dc = Win.create_dc(screen)
+    s.memory = Win.dib_section(s.memory_dc, BmpHeader { width: s.rect.w, height: -s.rect.h }, 0, mut s.memory_bits, 0, 0)
+    if s.memory != 0 { let _ = Win.select(s.memory_dc, s.memory) }
+    let _ = Win.release_dc(0, screen)
+}
+
+/// The pixels are the ones in memory from now on.
+pub fn Screen.from_memory(mut s: Screen) {
+    s.format = BGRA
+    s.map = Mapped { data: s.memory_bits, row: s.rect.w.to_u32() * 4 }
+    s.copying = .Here
+    s.plain = true
+    s.flat = true
+}
+
+/// A made-up desktop, for tests.
+pub fn Screen.grab_fake(mut s: Screen) needs { Sys } {
+    let fresh = s.memory == 0
+    s.ready_memory()
+    if s.memory == 0 { return }
+    if fresh {
+        let p = sample_desk(s.rect.w.to_u32(), s.rect.h.to_u32())
+        let _ = Win.memcpy_out(s.memory_bits, p.px, p.px.len())
+    }
+    s.from_memory()
+}
+
+/// The same with `p` on it, 300 pixels from the left and 200 from the top.
+pub fn Screen.fake_with(mut s: Screen, p: Pic) needs { Sys } {
+    s.ready_memory()
+    if s.memory == 0 { return }
+    let q = sample_desk(s.rect.w.to_u32(), s.rect.h.to_u32())
+    for y in 0..std.num.min<u32>(p.h, q.h - 200) { q.px.copy_from_slice(((y + 200).to_u64() * q.w.to_u64() + 300) * 4, p.px, y.to_u64() * p.w.to_u64() * 4, std.num.min<u32>(p.w, q.w - 300).to_u64() * 4) }
+    let _ = Win.memcpy_out(s.memory_bits, q.px, q.px.len())
+}
+
+/// Gives up on what the card was asked for: the pixels, and the picture in the layer.
+pub fn Screen.forget(mut s: Screen, card: Card) needs { Sys } {
+    if s.copying is .Here && !s.plain { Com.com_unmap(vt(card.context, 15), card.context, s.staging, 0) }
+    com_drop(mut s.staging)
+    s.current = false
+    s.copying = .No
+}
+
+/// Waits (not for long) for the displays that are drawn from memory: they have to be readable
+/// before anything shows.
+pub fn Freezer.ready_flat(mut f: Freezer) needs { Sys } {
+    let until = std.perf.now_ns() + 200_000_000
+    for i in 0..f.screens.len() {
+        if !f.screens[i].flat { continue }
+        while f.screens[i].copying is .OnItsWay && std.perf.now_ns() < until { let _ = f.pixels(false) }
+        if !(f.screens[i].copying is .Here) { let _ = f.screens[i].grab_plain() }
+    }
+}
+
+/// The frozen pixel at `p`, once it can be read.
+pub fn Freezer.pixel(mut f: Freezer, p: Spot) -> Option<Rgb> needs { Sys } {
+    for i in 0..f.screens.len() {
+        if !f.screens[i].rect.has(p) { continue }
+        if !(f.screens[i].copying is .Here) { return .None }
+        f.screens[i].ready_table()
+        return .Some(f.screens[i].read(p.x - f.screens[i].rect.x, p.y - f.screens[i].rect.y))
+    }
+    .None
+}
+
+/// Pixel `x`, `y` of this display.
+pub fn Screen.read(s: Screen, x: i32, y: i32) -> Rgb needs { Sys } {
+    let row = s.map.data + y.to_u64() * s.map.row.to_u64()
+    if s.format == HALF_FLOAT {
+        let v = std.ffi.Ptr.from_raw<u64>(row + x.to_u64() * 8).read()
+        return rgb(s.table[v & 0xFFFF], s.table[(v >> 16) & 0xFFFF], s.table[(v >> 32) & 0xFFFF])
+    }
+    let v = std.ffi.Ptr.from_raw<u32>(row + x.to_u64() * 4).read()
+    // Blue or red first, by the format.
+    if s.format == BGRA { rgb((v >> 16 & 255).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()) } else { rgb((v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16 & 255).to_u8()) }
+}
+
+/// Works out how this HDR picture becomes an ordinary one, if that hasn't happened yet.
+pub fn Screen.ready_table(mut s: Screen) needs { Sys } {
+    if s.format != HALF_FLOAT || s.table.len() > 0 { return }
+    let white: f32 = if s.white > 0.0 { s.white } else { 1.0 }
+    let samples: Vec<u16> = []
+    let w = s.rect.w.to_u64()
+    let n = w * s.rect.h.to_u64()
+    let i: u64 = 0
+    while i < n {
+        let v = std.ffi.Ptr.from_raw<u64>(s.map.data + (i / w) * s.map.row.to_u64() + (i % w) * 8).read()
+        let top: u64 = 0
+        for c in 0u32..3u32 {
+            let q = (v >> (c * 16)) & 0xFFFF
+            if q <= 0x7C00 && q > top { top = q }
+        }
+        samples.push(top.to_u16())
+        i += SAMPLE
+    }
+    let peak = peak_of(mut samples, white)
+    s.table = tone_table(white, peak)
+}
+
+/// The frozen pixels of `a` as a picture; what lies between displays is black.
+pub fn Freezer.cut(mut f: Freezer, a: Area) -> Pic needs { Sys } {
+    let out = Pic.blank(a.w.to_u32(), a.h.to_u32())
+    let line = a.w.to_u64() * 4
+    // Pixels that came over opaque already.
+    let done: u64 = 0
+    for i in 0..f.screens.len() {
+        let .Some(o) = f.screens[i].rect.overlap(a) else { continue }
+        if !(f.screens[i].copying is .Here) { continue }
+        f.screens[i].ready_table()
+        let r = f.screens[i].rect
+        let n = o.w.to_u64() * 4
+        if f.screens[i].format == BGRA { done += o.w.to_u64() * o.h.to_u64() }
+        for row in 0i32..o.h {
+            let to = (o.y - a.y + row).to_u64() * line + (o.x - a.x).to_u64() * 4
+            if f.screens[i].format == BGRA {
+                let from = f.screens[i].map.data + (o.y - r.y + row).to_u64() * f.screens[i].map.row.to_u64() + (o.x - r.x).to_u64() * 4
+                let _ = Proc.copy_opaque(mut out.px[to..to + n], from, n)
+            } else {
+                for k in 0i32..o.w {
+                    let c = f.screens[i].read(o.x - r.x + k, o.y - r.y + row)
+                    let at = to + k.to_u64() * 4
+                    out.px[at] = c.b
+                    out.px[at + 1] = c.g
+                    out.px[at + 2] = c.r
+                }
+            }
+        }
+    }
+    // What lies between displays, and what was read pixel by pixel.
+    if done != a.w.to_u64() * a.h.to_u64() { opaque(mut out.px) }
+    out
+}
+
+@overflow(wrap)
+priv fn opaque(mut px: [u8]) {
+    let i: u64 = 3
+    while i < px.len() {
+        px[i] = 255
+        i += 4
+    }
+}
+
+/// True when a display's picture is nothing but black: right after signing in Windows can hand
+/// over an empty one.
+pub fn Screen.blank(s: Screen) -> bool needs { Sys } {
+    s.copying is .Here && all_black(s.map.data, s.map.row.to_u64(), s.rect, if s.format == HALF_FLOAT { 8 } else { 4 })
+}
+
+/// The same for what GDI had to say.
+pub fn Screen.plain_blank(s: Screen) -> bool needs { Sys } { all_black(s.memory_bits, s.rect.w.to_u64() * 4, s.rect, 4) }
+
+priv fn all_black(data: u64, row: u64, r: Area, size: u64) -> bool needs { Sys } {
+    let mask: u64 = if size == 8 { 0xFFFFFFFFFFFF } else { 0xFFFFFF }
+    let w = r.w.to_u64()
+    let n = w * r.h.to_u64()
+    let step = std.num.max<u64>(n / 4096, 1) | 1
+    let i: u64 = 0
+    while i < n {
+        let at = data + (i / w) * row + (i % w) * size
+        let v = if size == 8 { std.ffi.Ptr.from_raw<u64>(at).read() } else { std.ffi.Ptr.from_raw<u32>(at).read().to_u64() }
+        if v & mask != 0 { return false }
+        i += step
+    }
+    true
+}
+
+/// Lets go of everything.
+pub fn Freezer.close(mut f: Freezer) needs { Sys } {
+    f.part()
+    for i in 0..f.cards.len() { f.cards[i].drop() }
+    f = Freezer {}
+}
+
+/// Lets go of the displays and the layer, but not of the graphics cards.
+pub fn Freezer.part(mut f: Freezer) needs { Sys } {
+    f.thaw()
+    for i in 0..f.screens.len() {
+        f.screens[i].empty()
+        com_drop(mut f.screens[i].duplication)
+        com_drop(mut f.screens[i].output)
+        com_drop(mut f.screens[i].visual)
+    }
+    f.unchain()
+    com_drop(mut f.root)
+    com_drop(mut f.target)
+    com_drop(mut f.compositor)
+}

@@ -1,0 +1,521 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// What the editor does with the picture itself rather than drawing over it: blur, erase, enlarge
+/// a detail, dim everything else, and set the whole on a backdrop.
+namespace bloodwidow
+
+/// A rectangle with round corners, to fractions of a pixel.
+@overflow(wrap)
+pub fn Mask.rounded(mut m: Mask, s: Span, radius: f32) {
+    let r = std.f32.min(radius, std.f32.min(s.w(), s.h()) / 2.0)
+    if r <= 0.5 {
+        m.block(s)
+        return
+    }
+    let rows = m.rows(s.y0, s.y1)
+    for y in rows.0..rows.1 {
+        let c = m.columns(y, s.x0, s.x1)
+        let i = (y - m.at.y).to_u64() * m.at.w.to_u64() + c.0.to_u64()
+        for x in c.0..c.1 {
+            cover(mut m.a, i, 0.5 - round_far(s, r, (x + m.at.x).to_f32() + 0.5, y.to_f32() + 0.5))
+            i += 1
+        }
+    }
+}
+
+/// Its outline, `half` to each side of the edge.
+@overflow(wrap)
+pub fn Mask.rounded_ring(mut m: Mask, s: Span, radius: f32, half: f32) {
+    let r = std.f32.min(radius, std.f32.min(s.w(), s.h()) / 2.0)
+    let rows = m.rows(s.y0 - half - 1.0, s.y1 + half + 1.0)
+    for y in rows.0..rows.1 {
+        let c = m.columns(y, s.x0 - half - 1.0, s.x1 + half + 1.0)
+        let i = (y - m.at.y).to_u64() * m.at.w.to_u64() + c.0.to_u64()
+        for x in c.0..c.1 {
+            cover(mut m.a, i, half + 0.5 - std.f32.abs(round_far(s, r, (x + m.at.x).to_f32() + 0.5, y.to_f32() + 0.5)))
+            i += 1
+        }
+    }
+}
+
+/// How far a point is from the edge of a rounded rectangle: below 0 inside.
+@inline
+priv fn round_far(s: Span, r: f32, x: f32, y: f32) -> f32 {
+    let dx = std.f32.abs(x - (s.x0 + s.x1) / 2.0) - (s.x1 - s.x0) / 2.0 + r
+    let dy = std.f32.abs(y - (s.y0 + s.y1) / 2.0) - (s.y1 - s.y0) / 2.0 + r
+    if dx > 0.0 && dy > 0.0 { std.f32.sqrt(dx * dx + dy * dy) - r } else { std.f32.max(dx, dy) - r }
+}
+
+// ---------------------------------------------------------------------------
+// Blur
+// ---------------------------------------------------------------------------
+
+/// How far a blur of this size smears, in pixels of the picture.
+priv fn soft_reach(width: f32) -> f32 { 4.0 + width * 2.0 }
+
+/// A small copy of part of the picture, smeared: cells of `f` pixels, the first at `x`, `y` cells.
+pub struct Smear { f: i32, x: i32, y: i32, w: i32, h: i32, v: Vec<f32> }
+
+priv const SMEAR_CELLS: i32 = 3
+
+/// Averages the picture into cells and smears those: a wide blur costs no more than a narrow one.
+@overflow(wrap)
+priv fn smear(base: Pic, r: Area, reach: f32) -> Smear {
+    let f = std.num.max<i32>(std.f32.round(reach / SMEAR_CELLS.to_f32()).to_i32(), 1)
+    let more = SMEAR_CELLS * 2 + 1
+    // Cells lie the same way wherever the part begins, so that nothing shimmers while it is drawn.
+    let x0 = std.num.max<i32>(r.x / f - more, 0)
+    let y0 = std.num.max<i32>(r.y / f - more, 0)
+    let x1 = std.num.min<i32>((r.r() - 1) / f + more, (base.w.to_i32() - 1) / f) + 1
+    let y1 = std.num.min<i32>((r.b() - 1) / f + more, (base.h.to_i32() - 1) / f) + 1
+    let w = x1 - x0
+    let h = y1 - y0
+    let v = std.Vec.filled(w.to_u64() * h.to_u64() * 4, 0.0f32)
+    // Four places of each cell are enough: the cells are averaged with their neighbours twice.
+    let a = f / 4
+    let b = f - 1 - a
+    let i: u64 = 0
+    for y in y0..y1 {
+        let up = std.num.min<i32>(y * f + a, base.h.to_i32() - 1).to_u64() * base.w.to_u64()
+        let low = std.num.min<i32>(y * f + b, base.h.to_i32() - 1).to_u64() * base.w.to_u64()
+        for x in x0..x1 {
+            let l = std.num.min<i32>(x * f + a, base.w.to_i32() - 1).to_u64()
+            let r = std.num.min<i32>(x * f + b, base.w.to_i32() - 1).to_u64()
+            let p = std.bytes.load_u32_le(base.px, (up + l) * 4)
+            let q = std.bytes.load_u32_le(base.px, (up + r) * 4)
+            let s = std.bytes.load_u32_le(base.px, (low + l) * 4)
+            let t = std.bytes.load_u32_le(base.px, (low + r) * 4)
+            for c in 0u32..4u32 { v[i + c.to_u64()] = ((p >> (c * 8) & 255) + (q >> (c * 8) & 255) + (s >> (c * 8) & 255) + (t >> (c * 8) & 255)).to_f32() * 0.25 }
+            i += 4
+        }
+    }
+    let s = Smear { f, x: x0, y: y0, w, h, v }
+    for _ in 0..2 {
+        s.pass(w, h, 4, w.to_u64() * 4)
+        s.pass(h, w, w.to_u64() * 4, 4)
+    }
+    s
+}
+
+/// The average of each cell and its neighbours along lines of `n` cells, `step` apart.
+@overflow(wrap)
+priv fn Smear.pass(mut s: Smear, n: i32, lines: i32, step: u64, next: u64) {
+    let line = std.Vec.filled(n.to_u64(), 0.0f32)
+    for l in 0..lines.to_u64() {
+        for c in 0u64..4u64 {
+            let at = l * next + c
+            let sum: f32 = 0.0
+            let count: f32 = 0.0
+            for i in 0..n.to_u64() { line[i] = s.v[at + i * step] }
+            for i in 0..std.num.min<i32>(SMEAR_CELLS, n) { sum += line[i.to_u64()]; count += 1.0 }
+            for i in 0..n {
+                if i + SMEAR_CELLS < n { sum += line[(i + SMEAR_CELLS).to_u64()]; count += 1.0 }
+                if i - SMEAR_CELLS - 1 >= 0 { sum -= line[(i - SMEAR_CELLS - 1).to_u64()]; count -= 1.0 }
+                s.v[at + i.to_u64() * step] = sum / count
+            }
+        }
+    }
+}
+
+/// The colours of all cells at this height of the picture.
+@overflow(wrap)
+priv fn Smear.level(s: Smear, y: f32, mut out: [f32]) {
+    let fy = std.f32.clamp(y / s.f.to_f32() - 0.5 - s.y.to_f32(), 0.0, (s.h - 1).to_f32())
+    let y0 = fy.to_i32()
+    let ty = fy - y0.to_f32()
+    let n = s.w.to_u64() * 4
+    let a = y0.to_u64() * n
+    let b = if y0 + 1 < s.h { a + n } else { a }
+    for i in 0..n { out[i] = s.v[a + i] + (s.v[b + i] - s.v[a + i]) * ty }
+}
+
+/// Blurs the part `r` of the picture.
+@overflow(wrap)
+priv fn paint_soft(mut s: Sheet, base: Pic, l: Lay, r: Span, reach: f32, at: Area) {
+    let all = area(0, 0, base.w.to_i32(), base.h.to_i32())
+    let .Some(whole) = r.pixels().overlap(all) else { return }
+    // Only what can be seen has to be made.
+    let p = l.back(dot(at.x.to_f32(), at.y.to_f32()))
+    let q = l.back(dot(at.r().to_f32(), at.b().to_f32()))
+    let .Some(shown) = span(p, q).pixels().overlap(whole) else { return }
+    let m = smear(base, shown, reach)
+    let to = l.span(Span { x0: whole.x.to_f32(), y0: whole.y.to_f32(), x1: whole.r().to_f32(), y1: whole.b().to_f32() })
+    let x0 = std.num.max<i32>(std.f32.round(to.x0).to_i32(), at.x)
+    let x1 = std.num.min<i32>(std.f32.round(to.x1).to_i32(), at.r())
+    let row = std.Vec.filled(m.w.to_u64() * 4, 0.0f32)
+    let step = 1.0 / (l.z * m.f.to_f32())
+    let from = (0.5 - l.x) * step - 0.5 - m.x.to_f32()
+    let most = (m.w - 1).to_f32()
+    for y in std.num.max<i32>(std.f32.round(to.y0).to_i32(), at.y)..std.num.min<i32>(std.f32.round(to.y1).to_i32(), at.b()) {
+        m.level(l.back(dot(0.0, y.to_f32() + 0.5)).y, mut row)
+        let i = (y.to_u64() * s.w.to_u64() + std.num.max<i32>(x0, 0).to_u64()) * 4
+        for x in x0..x1 {
+            let fx = std.f32.clamp(x.to_f32() * step + from, 0.0, most)
+            let n = fx.to_u64()
+            let t = fx - n.to_f32()
+            let a = n * 4
+            let b = if n + 1 < m.w.to_u64() { a + 4 } else { a }
+            let c = (row[a] + (row[b] - row[a]) * t + 0.5).to_u32() | (row[a + 1] + (row[b + 1] - row[a + 1]) * t + 0.5).to_u32() << 8 | (row[a + 2] + (row[b + 2] - row[a + 2]) * t + 0.5).to_u32() << 16 | (row[a + 3] + (row[b + 3] - row[a + 3]) * t + 0.5).to_u32() << 24
+            if s.behind is .Some(b) { c = solid(c, b) }
+            std.bytes.store_u32_le_slice(mut s.px, i, c)
+            i += 4
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Erase
+// ---------------------------------------------------------------------------
+
+/// Covers the part `r` with what is around it: every pixel is mixed from the four edges, the
+/// nearer the stronger. Nothing of what was there goes into it.
+@overflow(wrap)
+priv fn paint_erase(mut s: Sheet, base: Pic, l: Lay, r: Span, at: Area) {
+    let all = area(0, 0, base.w.to_i32(), base.h.to_i32())
+    let .Some(q) = r.pixels().overlap(all) else { return }
+    // The rows and columns just outside; a side at the picture's edge has none.
+    let sides = [q.x > 0, q.r() < all.w, q.y > 0, q.b() < all.h]
+    let left = edge_line(base, spot(std.num.max<i32>(q.x - 1, 0), q.y), spot(0, 1), q.h)
+    let right = edge_line(base, spot(std.num.min<i32>(q.r(), all.w - 1), q.y), spot(0, 1), q.h)
+    let top = edge_line(base, spot(q.x, std.num.max<i32>(q.y - 1, 0)), spot(1, 0), q.w)
+    let low = edge_line(base, spot(q.x, std.num.min<i32>(q.b(), all.h - 1)), spot(1, 0), q.w)
+    // On a plain ground that is what goes there, whatever the edges cut through.
+    let plain = mostly([(sides[0], left.clone()), (sides[1], right.clone()), (sides[2], top.clone()), (sides[3], low.clone())])
+    // The whole picture: there is nothing around it.
+    let none = !(sides[0] || sides[1] || sides[2] || sides[3])
+    let to = l.span(Span { x0: q.x.to_f32(), y0: q.y.to_f32(), x1: q.r().to_f32(), y1: q.b().to_f32() })
+    let x0 = std.num.max<i32>(std.f32.round(to.x0).to_i32(), at.x)
+    let x1 = std.num.min<i32>(std.f32.round(to.x1).to_i32(), at.r())
+    for y in std.num.max<i32>(std.f32.round(to.y0).to_i32(), at.y)..std.num.min<i32>(std.f32.round(to.y1).to_i32(), at.b()) {
+        let i = (y.to_u64() * s.w.to_u64() + std.num.max<i32>(x0, 0).to_u64()) * 4
+        for x in x0..x1 {
+            let p = l.back(dot(x.to_f32() + 0.5, y.to_f32() + 0.5))
+            let px = std.num.clamp<i32>(p.x.to_i32() - q.x, 0, q.w - 1)
+            let py = std.num.clamp<i32>(p.y.to_i32() - q.y, 0, q.h - 1)
+            // Squared, so that a side only counts where it is near.
+            let w = [side_pull(sides[0], px), side_pull(sides[1], q.w - 1 - px), side_pull(sides[2], py), side_pull(sides[3], q.h - 1 - py)]
+            let sum = w[0] + w[1] + w[2] + w[3]
+            let c: u32 = plain ?? 0
+            for n in 0u64..(if plain is .Some(_) { 0u64 } else { 4u64 }) {
+                let v = if none { 255.0f32 } else { (left[py.to_u64() * 4 + n] * w[0] + right[py.to_u64() * 4 + n] * w[1] + top[px.to_u64() * 4 + n] * w[2] + low[px.to_u64() * 4 + n] * w[3]) / sum }
+                c |= std.f32.clamp(v + 0.5, 0.0, 255.0).to_u32() << (n.to_u32() * 8)
+            }
+            if s.behind is .Some(b) { c = solid(c, b) }
+            std.bytes.store_u32_le_slice(mut s.px, i, c)
+            i += 4
+        }
+    }
+}
+
+/// The colour that more than half of these lines have, if there is one.
+@overflow(wrap)
+priv fn mostly(lines: [(bool, Vec<f32>)]) -> Option<u32> {
+    let count = std.Vec.filled(4096, 0u32)
+    let all: u32 = 0
+    for l in lines {
+        if !l.0 { continue }
+        for i in 0..l.1.len() / 4 {
+            count[shade_of(l.1, i)] += 1
+            all += 1
+        }
+    }
+    let best: u64 = 0
+    for i in 0u64..4096u64 { if count[i] > count[best] { best = i } }
+    if all == 0 || count[best] * 2 <= all { return .None }
+    let sum = [0.0f32; 4]
+    for l in lines {
+        if !l.0 { continue }
+        for i in 0..l.1.len() / 4 { if shade_of(l.1, i) == best { for c in 0u64..4u64 { sum[c] += l.1[i * 4 + c] } } }
+    }
+    let out: u32 = 0
+    for c in 0u64..4u64 { out |= (sum[c] / count[best].to_f32() + 0.5).to_u32() << (c.to_u32() * 8) }
+    .Some(out)
+}
+
+/// Which of 4096 rough colours this one is.
+@inline
+priv fn shade_of(v: [f32], i: u64) -> u64 { v[i * 4].to_u64() / 16 | v[i * 4 + 1].to_u64() / 16 * 16 | v[i * 4 + 2].to_u64() / 16 * 256 }
+
+@inline
+priv fn side_pull(there: bool, far: i32) -> f32 {
+    if !there { return 0.0 }
+    let d = far.to_f32() + 1.0
+    1.0 / (d * d)
+}
+
+/// A line of the picture from `from` on, `n` pixels, each averaged with two to either side.
+@overflow(wrap)
+priv fn edge_line(base: Pic, from: Spot, step: Spot, n: i32) -> Vec<f32> {
+    let out = std.Vec.filled(n.to_u64() * 4, 0.0f32)
+    for i in 0..n {
+        let count: f32 = 0.0
+        for k in std.num.max<i32>(i - 2, 0)..std.num.min<i32>(i + 3, n) {
+            let at = ((from.y + step.y * k).to_u64() * base.w.to_u64() + (from.x + step.x * k).to_u64()) * 4
+            for c in 0u64..4u64 { out[i.to_u64() * 4 + c] += base.px[at + c].to_f32() }
+            count += 1.0
+        }
+        for c in 0u64..4u64 { out[i.to_u64() * 4 + c] /= count }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pictures and details
+// ---------------------------------------------------------------------------
+
+/// Puts a picture into `to` on the sheet, with corners of `radius`.
+@overflow(wrap)
+priv fn paint_image(mut s: Sheet, pic: Pic, from: Span, to: Span, radius: f32, strength: u32, at: Area) {
+    if pic.w == 0 || pic.h == 0 || from.w() <= 0.0 { return }
+    let .Some(here) = to.pixels().overlap(at) else { return }
+    let k = Mask.over(here)
+    k.rounded(to, radius)
+    // Where all of that picture would lie.
+    let z = to.w() / from.w()
+    let l = Lay { x: to.x0 - from.x0 * z, y: to.y0 - from.y0 * z, z }
+    for row in 0..k.at.h.to_u64() {
+        let y = k.at.y + row.to_i32()
+        for x in k.from[row]..k.to[row] {
+            let a = k.a[row * k.at.w.to_u64() + x.to_u64()].to_u32()
+            if a == 0 { continue }
+            let c = seen(pic, l, k.at.x + x, y)
+            let i = (y.to_u64() * s.w.to_u64() + (k.at.x + x).to_u64()) * 4
+            let v = (a * (c >> 24) / 255 * strength + 127) / 255
+            if v > 0 { lay(mut s.px, i, rgb((c >> 16 & 255).to_u8(), (c >> 8 & 255).to_u8(), (c & 255).to_u8()), v) }
+        }
+    }
+}
+
+/// Where a detail that is to be shown larger goes: beside it, where there is room.
+priv fn beside(src: Span, zoom: f32, w: f32, h: f32) -> Span {
+    let lw = src.w() * zoom
+    let lh = src.h() * zoom
+    let gap = std.f32.max(std.f32.min(w, h) * 0.04, 12.0)
+    let mid = src.mid()
+    let tries = [dot(src.x1 + gap + lw / 2.0, mid.y), dot(src.x0 - gap - lw / 2.0, mid.y), dot(mid.x, src.y1 + gap + lh / 2.0), dot(mid.x, src.y0 - gap - lh / 2.0)]
+    let best = tries[0]
+    for t in tries {
+        if t.x - lw / 2.0 >= 0.0 && t.x + lw / 2.0 <= w && t.y - lh / 2.0 >= -lh / 4.0 && t.y + lh / 2.0 <= h + lh / 4.0 {
+            best = t
+            break
+        }
+    }
+    // In the picture as far as it fits.
+    let x = std.f32.clamp(best.x, std.f32.min(lw / 2.0, w / 2.0), std.f32.max(w - lw / 2.0, w / 2.0))
+    let y = std.f32.clamp(best.y, std.f32.min(lh / 2.0, h / 2.0), std.f32.max(h - lh / 2.0, h / 2.0))
+    Span { x0: x - lw / 2.0, y0: y - lh / 2.0, x1: x + lw / 2.0, y1: y + lh / 2.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Spotlight
+// ---------------------------------------------------------------------------
+
+/// Dims everything in `clip` but the spots.
+@overflow(wrap)
+priv fn paint_spots(mut s: Sheet, list: [Mark], l: Lay, clip: Area) {
+    let some = false
+    let strength: u32 = 0
+    for m in list {
+        if m.tool != .Spot || m.hidden { continue }
+        some = true
+        strength = std.num.max<u32>(strength, m.alpha.to_u32())
+    }
+    if !some { return }
+    let k = Mask.over(clip)
+    std.slice.fill(mut k.a, 255u8)
+    for i in 0..k.from.len() {
+        k.from[i] = 0
+        k.to[i] = k.at.w
+    }
+    for m in list {
+        if m.tool != .Spot || m.hidden { continue }
+        let to = l.span(span(m.a, m.b))
+        let r = std.f32.min(10.0 * l.z, std.f32.min(to.w(), to.h()) / 2.0)
+        let .Some(here) = to.pixels().overlap(clip) else { continue }
+        for y in here.y..here.b() {
+            let i = (y - clip.y).to_u64() * clip.w.to_u64() + (here.x - clip.x).to_u64()
+            for x in here.x..here.r() {
+                let c = std.f32.clamp(round_far(to, r, x.to_f32() + 0.5, y.to_f32() + 0.5) + 0.5, 0.0, 1.0)
+                k.a[i] = std.num.min<u8>(k.a[i], (c * 255.0 + 0.5).to_u8())
+                i += 1
+            }
+        }
+    }
+    s.touch(clip)
+    s.ink(k, BLACK, strength)
+}
+
+// ---------------------------------------------------------------------------
+// The backdrop
+// ---------------------------------------------------------------------------
+
+/// What the finished picture stands on.
+@derive(Copy, Eq)
+pub struct Backdrop {
+    /// 0 for none, else one of `BACKS`, or `BACK_OWN` for a colour of the user's.
+    kind: u64 = 0
+    own: Rgb = RED
+    /// The room around the picture and the size of its corners, in hundredths of its shorter side.
+    room: f32 = 9.0
+    round: f32 = 3.0
+    shadow: bool = true
+}
+
+pub struct Back { name: str, a: Rgb, b: Rgb }
+
+priv const BACK_OWN: u64 = 7
+
+priv fn backs() -> Vec<Back> {
+    [
+        Back { name: "Blood", a: rgb(206, 24, 40), b: rgb(40, 6, 14) }
+        Back { name: "Ember", a: rgb(255, 150, 66), b: rgb(196, 30, 62) }
+        Back { name: "Dusk", a: rgb(44, 54, 116), b: rgb(228, 142, 92) }
+        Back { name: "Sea", a: rgb(16, 84, 104), b: rgb(150, 220, 194) }
+        Back { name: "Paper", a: rgb(240, 237, 230), b: rgb(224, 219, 209) }
+        Back { name: "Night", a: rgb(38, 38, 43), b: rgb(12, 12, 14) }
+    ]
+}
+
+/// The backdrop's two colours, from the upper left to the lower right.
+pub fn Backdrop.colours(b: Backdrop) -> (Rgb, Rgb) {
+    let all = backs()
+    if b.kind >= 1 && b.kind <= all.len() { (all[b.kind - 1].a, all[b.kind - 1].b) } else { (b.own, b.own) }
+}
+
+/// The room around a picture of this size and its corners, in pixels.
+pub fn Backdrop.pad(b: Backdrop, w: f32, h: f32) -> f32 { std.f32.round(std.f32.min(w, h) * b.room / 100.0) }
+
+pub fn Backdrop.corner(b: Backdrop, w: f32, h: f32) -> f32 { std.f32.min(w, h) * b.round / 100.0 }
+
+/// Paints everything around the part `kept` of the picture, over what is there. Past the
+/// backdrop comes `beyond`, or nothing.
+@overflow(wrap)
+priv fn paint_matte(mut s: Sheet, l: Lay, kept: Span, b: Backdrop, beyond: Option<Rgb>, clip: Area) {
+    let pad = b.pad(kept.w(), kept.h()) * l.z
+    let to = l.span(kept)
+    let out = to.grown(pad)
+    let r = b.corner(kept.w(), kept.h()) * l.z
+    let two = b.colours()
+    // The shadow lies a little lower than the picture and fades out before the backdrop ends.
+    let deep = std.f32.max(pad * 0.75, 1.0)
+    let low = Span { y0: to.y0 + pad * 0.16, y1: to.y1 + pad * 0.16, ..to }
+    let dr = two.1.r.to_f32() - two.0.r.to_f32()
+    let dg = two.1.g.to_f32() - two.0.g.to_f32()
+    let db = two.1.b.to_f32() - two.0.b.to_f32()
+    let inner = r * 0.3 + 1.0
+    s.touch(clip)
+    for y in clip.y..clip.b() {
+        let cy = y.to_f32() + 0.5
+        let i = (y.to_u64() * s.w.to_u64() + clip.x.to_u64()) * 4
+        // The stretch of this row that is all picture.
+        let edge = if cy > to.y0 + r + 1.0 && cy < to.y1 - r - 1.0 { 1.0f32 } else if cy > to.y0 + inner && cy < to.y1 - inner { r + 1.0 } else { 1.0e9f32 }
+        let free0 = if edge < 1.0e8 { std.f32.ceil(to.x0 + edge).to_i32() } else { clip.r() }
+        let free1 = if edge < 1.0e8 { std.f32.floor(to.x1 - edge).to_i32() } else { clip.r() }
+        let past = cy < out.y0 || cy > out.y1
+        let x = clip.x
+        while x < clip.r() {
+            if x >= free0 && x < free1 {
+                i += (std.num.min<i32>(free1, clip.r()) - x).to_u64() * 4
+                x = free1
+                continue
+            }
+            let cx = x.to_f32() + 0.5
+            if past || cx < out.x0 || cx > out.x1 {
+                if beyond is .Some(c) { std.bytes.store_u32_le_slice(mut s.px, i, c.b.to_u32() | c.g.to_u32() << 8 | c.r.to_u32() << 16 | 0xFF000000) }
+            } else {
+                let far = round_far(to, r, cx, cy)
+                if far > -0.5 {
+                    let t = ((cx - out.x0) / (out.x1 - out.x0) + (cy - out.y0) / (out.y1 - out.y0)) / 2.0
+                    let k: f32 = 1.0
+                    if b.shadow {
+                        let d = round_far(low, r, cx, cy)
+                        if d < deep {
+                            let f = 1.0 - std.f32.clamp((d + deep * 0.25) / (deep * 1.25), 0.0, 1.0)
+                            k = 1.0 - 0.5 * f * f
+                        }
+                    }
+                    // A touch of noise, or dark colours would show steps.
+                    let n = ((x * 7 + y * 13) & 15).to_f32() / 16.0
+                    let c = rgb(((two.0.r.to_f32() + dr * t) * k + n).to_u8(), ((two.0.g.to_f32() + dg * t) * k + n).to_u8(), ((two.0.b.to_f32() + db * t) * k + n).to_u8())
+                    if far >= 0.5 {
+                        std.bytes.store_u32_le_slice(mut s.px, i, c.b.to_u32() | c.g.to_u32() << 8 | c.r.to_u32() << 16 | 0xFF000000)
+                    } else {
+                        let a = ((far + 0.5) * 255.0 + 0.5).to_u32()
+                        if a > 0 { lay(mut s.px, i, c, a) }
+                    }
+                }
+            }
+            x += 1
+            i += 4
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Turning
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Turn { Left, Right, Mirror }
+
+/// The picture turned by a quarter, or mirrored left to right.
+@overflow(wrap)
+pub fn Pic.turned(p: Pic, how: Turn) -> Pic {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let out = if how == .Mirror { Pic.blank(p.w, p.h) } else { Pic.blank(p.h, p.w) }
+    let i: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let to = match how { .Mirror => y * w + (w - 1 - x), .Right => x * h + (h - 1 - y), .Left => (w - 1 - x) * h + y }
+            std.bytes.store_u32_le_slice(mut out.px, to * 4, std.bytes.load_u32_le(p.px, i))
+            i += 4
+        }
+    }
+    out
+}
+
+test "erasing leaves only what is around" {
+    let p = Pic.blank(60, 40)
+    p.dab(0, 0, 60, 40, rgb(40, 50, 60))
+    p.dab(20, 15, 12, 8, rgb(250, 250, 250))
+    let s = Sheet { w: 60, h: 40, px: p.px.clone() }
+    paint_erase(mut s, p, Lay {}, Span { x0: 18.0, y0: 13.0, x1: 34.0, y1: 25.0 }, s.all())
+    let same = true
+    for i in 0..60 * 40 { if s.px[i * 4] != 60 || s.px[i * 4 + 1] != 50 || s.px[i * 4 + 2] != 40 { same = false } }
+    assert same
+    // A line that goes through leaves no trace on a plain ground.
+    p.dab(0, 18, 60, 3, rgb(250, 250, 250))
+    let t = Sheet { w: 60, h: 40, px: p.px.clone() }
+    paint_erase(mut t, p, Lay {}, Span { x0: 18.0, y0: 13.0, x1: 34.0, y1: 25.0 }, t.all())
+    for x in 18u64..34u64 { assert t.px[(19 * 60 + x) * 4] == 60 }
+}
+
+test "a blur smears and stays inside" {
+    let p = Pic.blank(80, 60)
+    p.dab(0, 0, 40, 60, WHITE)
+    p.dab(40, 0, 40, 60, BLACK)
+    let s = Sheet { w: 80, h: 60, px: p.px.clone() }
+    paint_soft(mut s, p, Lay {}, Span { x0: 20.0, y0: 10.0, x1: 60.0, y1: 50.0 }, 12.0, s.all())
+    let q = Pic { w: 80, h: 60, px: s.px.clone() }
+    assert q.at(40, 30).r > 90 && q.at(40, 30).r < 165 && q.at(21, 30).r > 235 && q.at(58, 30).r < 20 && q.at(39, 5).r == 255 && q.at(40, 55).r == 0
+}
+
+test "turning four times is not turning" {
+    let p = sample_pic(31, 17)
+    let q = p.turned(.Right)
+    assert q.w == 17 && q.h == 31 && q.at(16, 0) == p.at(0, 0) && q.turned(.Left).px == p.px
+    assert q.turned(.Right).turned(.Right).turned(.Right).px == p.px && p.turned(.Mirror).turned(.Mirror).px == p.px && p.turned(.Mirror).at(30, 3) == p.at(0, 3)
+}
+
+test "the backdrop goes around" {
+    let s = Sheet { w: 140, h: 120, px: std.Vec.zeroed_u8(140 * 120 * 4) }
+    let b = Backdrop { kind: BACK_OWN, own: rgb(10, 200, 30), room: 25.0, round: 10.0, shadow: false }
+    // 100 by 80 with a room of 20 around it.
+    paint_matte(mut s, Lay { x: 20.0, y: 20.0 }, Span { x1: 100.0, y1: 80.0 }, b, .None, s.all())
+    let full = [(0u64, 0u64), (19u64, 60u64), (120u64, 60u64), (20u64, 20u64), (70u64, 19u64)]
+    for p in full { assert s.px[(p.1 * 140 + p.0) * 4 + 3] == 255 }
+    let free = [(20u64, 60u64), (119u64, 60u64), (26u64, 26u64), (70u64, 20u64)]
+    for p in free { assert s.px[(p.1 * 140 + p.0) * 4 + 3] == 0 }
+    assert s.px[1] == 200
+}

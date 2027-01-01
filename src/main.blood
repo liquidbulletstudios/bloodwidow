@@ -1,0 +1,38 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+namespace bloodwidow
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.Unsafe, ui.WindowHost, std.sys.Threads.Live } {
+        provide { Win, Com, Proc } {
+            let args = std.os.args()
+            if args.len() > 2 && args[0] == "--keyhook" { return keep_keys(std.num.parse_u64_radix(args[1], 10) ?? 0, args[2]) }
+            if args.len() > 1 && args[0] == "--news" { return ask_news(std.num.parse_u64_radix(args[1], 10) ?? 0) }
+            if args.len() > 1 && args[0] == "--update" { return fetch_update(std.num.parse_u64_radix(args[1], 10) ?? 0) }
+            if args.len() > 0 && args[0] == "--film" { return if Win.film() == 0 { 0 } else { 1 } }
+            // Only for its tests.
+            if std.sys.Env.var_non_empty("BLOODWIDOW_TRIAL") is .Some(_) {
+                if args.len() > 0 && args[0] == "--bench" { return bench(if args.len() > 1 { std.num.parse_u64_radix(args[1], 10) ?? 6 } else { 6 }, if args.len() > 2 { std.num.parse_u64_radix(args[2], 10) ?? 0 } else { 0 }, if args.len() > 3 { std.num.parse_u64_radix(args[3], 10) ?? 0 } else { 0 }, if args.len() > 4 { std.num.parse_u64_radix(args[4], 16) ?? 0 } else { 0 }) }
+                if args.len() > 0 && args[0] == "--memory" { return weigh(if args.len() > 1 { std.num.parse_u64_radix(args[1], 10) ?? 0 } else { 0 }) }
+                if args.len() > 1 && args[0] == "--pack" { return time_packing(args[1]) }
+                if args.len() > 0 && args[0] == "--ride" { return time_riding(if args.len() > 1 { std.num.parse_u64_radix(args[1], 10) ?? 200 } else { 200 }) }
+                if args.len() > 2 && args[0] == "--read" { return time_reading(args) }
+                if args.len() > 2 && args[0] == "--cost" { return cost(std.num.parse_u64_radix(args[1], 10) ?? 6, std.num.parse_u64_radix(args[2], 10) ?? 0) }
+                if args.len() > 1 && args[0] == "--watch" { return watch(std.num.parse_u64_radix(args[1], 10) ?? 10) }
+                if args.len() > 1 && args[0] == "--shots" { return shots(args[1]) }
+            }
+            // Files are opened, but a word that only looks like an option is a mistake.
+            let known = ["--background", "-b", "--capture", "-c", "--fullscreen", "-f", "--last", "-l", "--record", "-r", "--text", "-t", "--settings", "--quit", "--test-toast"]
+            if args.len() > 0 && args[0].starts_with("-") && std.sys.Env.var_non_empty("BLOODWIDOW_TRIAL") is .None {
+                // The installer starts the new version with this after an update.
+                let ok = args[0].starts_with("--updated=")
+                for k in known { if args[0] == k { ok = true } }
+                if !ok {
+                    std.sys.Stdio.eprintln("Blood Widow doesn't know ${args[0]}. It knows a file to open, --capture, --fullscreen, --last, --record, --text, --settings, --background and --quit.")
+                    return 1
+                }
+            }
+            start(if args.len() > 0 { args[0].clone() } else { "" })
+        }
+    }
+}

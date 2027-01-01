@@ -1,0 +1,249 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The logo: a black widow whose eight legs are the four corners of a viewfinder, each corner two
+/// legs, with the hourglass on her back. Below 40 pixels the legs would blur, so there the corners
+/// are plain brackets around the body. The shapes come from `Widow-brand/make.py`, on a tile 512
+/// wide: convex, clockwise, the last two are the hourglass.
+namespace bloodwidow
+
+priv const MARK_INK: Rgb = Rgb { r: 11, g: 9, b: 10 }
+priv const MARK_BONE: Rgb = Rgb { r: 246, g: 241, b: 241 }
+
+/// From 40 pixels up: how many corners each shape has, then the corners.
+priv const LARGE_SIZES: [u64; 20] = [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 4, 4]
+priv const LARGE_SHAPES: [f32; 176] = [
+    250.3, 194.4, 316.5, 50.7, 336.2, 79.2, 273.7, 205.6,
+    316.5, 50.7, 431.8, 55.5, 432.2, 60.5, 336.2, 79.2,
+    238.3, 205.6, 175.8, 79.2, 195.5, 50.7, 261.7, 194.4,
+    175.8, 79.2, 79.8, 60.5, 80.2, 55.5, 195.5, 50.7,
+    264.4, 213.5, 427.8, 164.0, 454.9, 187.4, 271.6, 238.5,
+    427.8, 164.0, 449.5, 83.7, 454.5, 84.3, 454.9, 187.4,
+    240.4, 238.5, 57.1, 187.4, 84.2, 164.0, 247.6, 213.5,
+    57.1, 187.4, 57.5, 84.3, 62.5, 83.7, 84.2, 164.0,
+    284.0, 257.6, 454.9, 310.9, 427.5, 333.6, 276.0, 282.4,
+    454.9, 310.9, 454.5, 423.7, 449.5, 424.3, 427.5, 333.6,
+    236.0, 282.4, 84.5, 333.6, 57.1, 310.9, 228.0, 257.6,
+    84.5, 333.6, 62.5, 424.3, 57.5, 423.7, 57.1, 310.9,
+    273.1, 309.3, 347.6, 429.0, 329.5, 457.1, 250.9, 322.7,
+    347.6, 429.0, 432.3, 449.5, 431.7, 454.5, 329.5, 457.1,
+    261.1, 322.7, 182.5, 457.1, 164.4, 429.0, 238.9, 309.3,
+    182.5, 457.1, 80.3, 454.5, 79.7, 449.5, 164.4, 429.0,
+    236.0, 142.0, 276.0, 142.0, 294.0, 164.0, 294.0, 204.0, 276.0, 226.0, 236.0, 226.0, 218.0, 204.0, 218.0, 164.0,
+    222.0, 216.0, 290.0, 216.0, 342.0, 268.0, 342.0, 338.0, 276.0, 420.0, 236.0, 420.0, 170.0, 338.0, 170.0, 268.0,
+    214.0, 262.0, 298.0, 262.0, 266.0, 318.0, 246.0, 318.0,
+    246.0, 318.0, 266.0, 318.0, 298.0, 374.0, 214.0, 374.0,
+]
+/// Below that.
+priv const SMALL_SIZES: [u64; 11] = [4, 4, 4, 4, 4, 4, 4, 4, 8, 4, 4]
+priv const SMALL_SHAPES: [f32; 96] = [
+    316.0, 40.0, 472.0, 40.0, 472.0, 92.0, 316.0, 92.0,
+    420.0, 40.0, 472.0, 40.0, 472.0, 196.0, 420.0, 196.0,
+    316.0, 420.0, 472.0, 420.0, 472.0, 472.0, 316.0, 472.0,
+    420.0, 316.0, 472.0, 316.0, 472.0, 472.0, 420.0, 472.0,
+    196.0, 92.0, 40.0, 92.0, 40.0, 40.0, 196.0, 40.0,
+    92.0, 196.0, 40.0, 196.0, 40.0, 40.0, 92.0, 40.0,
+    196.0, 472.0, 40.0, 472.0, 40.0, 420.0, 196.0, 420.0,
+    92.0, 472.0, 40.0, 472.0, 40.0, 316.0, 92.0, 316.0,
+    206.0, 134.0, 306.0, 134.0, 366.0, 204.0, 366.0, 308.0, 306.0, 378.0, 206.0, 378.0, 146.0, 308.0, 146.0, 204.0,
+    196.0, 176.0, 316.0, 176.0, 278.0, 256.0, 234.0, 256.0,
+    234.0, 256.0, 278.0, 256.0, 316.0, 336.0, 196.0, 336.0,
+]
+
+/// Which shape a point is in, or `sizes.len()` for none; the hourglass lies on top.
+@overflow(wrap)
+priv fn shape_at(sizes: [u64], shapes: [f32], x: f32, y: f32) -> u64 {
+    let hit = sizes.len()
+    let at: u64 = 0
+    for j in 0..sizes.len() {
+        let n = sizes[j]
+        let all = true
+        for i in 0u64..n {
+            let a = (at + i) * 2
+            let b = (at + (i + 1) % n) * 2
+            let ax = shapes[a]
+            let ay = shapes[a + 1]
+            if (shapes[b] - ax) * (y - ay) - (shapes[b + 1] - ay) * (x - ax) < 0.0 {
+                all = false
+                break
+            }
+        }
+        if all { hit = j }
+        at += n
+    }
+    hit
+}
+
+/// The logo `size` pixels wide: on its tile, or the spider alone. Around it is nothing (alpha 0).
+priv fn logo(size: u32, tile: bool) -> Pic { logo_of(size, tile, size < 40) }
+
+priv fn logo_of(size: u32, tile: bool, small: bool) -> Pic {
+    let out = Pic.blank(size, size)
+    let k = 512.0 / size.to_f32()
+    let count: u64 = if small { SMALL_SIZES.len() } else { LARGE_SIZES.len() }
+    for py in 0u32..size {
+        for px in 0u32..size {
+            let r: f32 = 0.0
+            let g: f32 = 0.0
+            let b: f32 = 0.0
+            let n: f32 = 0.0
+            // Four by four points per pixel.
+            for i in 0u32..16u32 {
+                let x = (px.to_f32() + ((i % 4).to_f32() + 0.5) / 4.0) * k
+                let y = (py.to_f32() + ((i / 4).to_f32() + 0.5) / 4.0) * k
+                let s = if small { shape_at(SMALL_SIZES, SMALL_SHAPES, x, y) } else { shape_at(LARGE_SIZES, LARGE_SHAPES, x, y) }
+                let c = MARK_INK
+                if s + 2 >= count {
+                    // The hourglass, or the tile, whose corners are cut at two ends.
+                    if s == count && (!tile || x + y < 84.0 || x + y > 940.0) { continue }
+                    c = RED
+                }
+                r += c.r.to_f32()
+                g += c.g.to_f32()
+                b += c.b.to_f32()
+                n += 1.0
+            }
+            if n == 0.0 { continue }
+            let i = (py.to_u64() * size.to_u64() + px.to_u64()) * 4
+            out.px[i] = (b / n).to_u8()
+            out.px[i + 1] = (g / n).to_u8()
+            out.px[i + 2] = (r / n).to_u8()
+            out.px[i + 3] = std.f32.round(n / 16.0 * 255.0).to_u8()
+        }
+    }
+    out
+}
+
+/// The letters of the name as in `Widow-brand/make.py`: strokes 18 wide on a grid 100 high, with
+/// cut corners. In front how far it is to the next letter. The bar of the B is one of its own.
+priv const LETTER_W: [f32; 15] = [138.0, 9.0, 0.0, 9.0, 66.0, 32.0, 89.0, 59.0, 44.0, 86.0, 89.0, 109.0, 66.0, 109.0, 0.0]
+priv const LETTER_I: [f32; 5] = [38.0, 9.0, 0.0, 9.0, 100.0]
+priv const LETTER_D: [f32; 17] = [104.0, 9.0, 50.0, 9.0, 9.0, 54.0, 9.0, 75.0, 30.0, 75.0, 70.0, 54.0, 91.0, 9.0, 91.0, 9.0, 50.0]
+priv const LETTER_O: [f32; 21] = [
+    108.0, 30.0, 9.0, 58.0, 9.0, 79.0, 30.0, 79.0, 70.0, 58.0, 91.0, 30.0, 91.0, 9.0, 70.0, 9.0, 30.0, 30.0, 9.0, 58.0, 9.0,
+]
+priv const LETTER_B: [f32; 23] = [
+    102.0, 9.0, 50.0, 9.0, 9.0, 52.0, 9.0, 68.0, 24.0, 68.0, 36.0, 54.0, 50.0, 73.0, 66.0, 73.0, 76.0, 56.0, 91.0, 9.0, 91.0, 9.0, 50.0,
+]
+priv const LETTER_B_BAR: [f32; 5] = [0.0, 9.0, 50.0, 56.0, 50.0]
+priv const LETTER_L: [f32; 7] = [86.0, 9.0, 0.0, 9.0, 91.0, 66.0, 91.0]
+
+/// How far the outline of a stroke lies from its middle at point `i` of `n`, half a width of 9.
+priv fn mitre(l: [f32], i: u64, n: u64) -> (f32, f32) {
+    let ax: f32 = 0.0
+    let ay: f32 = 0.0
+    let bx: f32 = 0.0
+    let by: f32 = 0.0
+    if i > 0 {
+        let dx = l[1 + i * 2] - l[i * 2 - 1]
+        let dy = l[2 + i * 2] - l[i * 2]
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        ax = dy / d
+        ay = -dx / d
+    }
+    if i + 1 < n {
+        let dx = l[3 + i * 2] - l[1 + i * 2]
+        let dy = l[4 + i * 2] - l[2 + i * 2]
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        bx = dy / d
+        by = -dx / d
+    }
+    if i == 0 { return (bx * 9.0, by * 9.0) }
+    if i + 1 == n { return (ax * 9.0, ay * 9.0) }
+    let t = 9.0 / (1.0 + ax * bx + ay * by)
+    ((ax + bx) * t, (ay + by) * t)
+}
+
+/// Draws one letter with its corner at `x`, `y`, `k` pixels to a unit, and says where the next begins.
+@overflow(wrap)
+priv fn draw_letter(mut out: Pic, l: [f32], x: f32, y: f32, k: f32, c: Rgb) -> f32 {
+    let n = (l.len() - 1) / 2
+    // Which of its sixteen points each pixel has inside, for the room this letter takes.
+    let x0 = x.to_u32()
+    let y0 = y.to_u32()
+    let w = std.num.min<u32>((x + 122.0 * k).to_u32() + 1, out.w) - x0
+    let h = std.num.min<u32>((y + 112.0 * k).to_u32() + 1, out.h) - y0
+    let hits = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 16)
+    for i in 0u64..n - 1 {
+        let a = mitre(l, i, n)
+        let b = mitre(l, i + 1, n)
+        let px = l[1 + i * 2]
+        let py = l[2 + i * 2]
+        let qx = l[3 + i * 2]
+        let qy = l[4 + i * 2]
+        let q: [f32; 8] = [px + a.0, py + a.1, qx + b.0, qy + b.1, qx - b.0, qy - b.1, px - a.0, py - a.1]
+        let one: [u64; 1] = [4]
+        for at in 0u64..hits.len() {
+            let p = at / 16
+            let sx = (x0.to_f32() + (p % w.to_u64()).to_f32() + ((at % 4).to_f32() + 0.5) / 4.0 - x) / k
+            let sy = (y0.to_f32() + (p / w.to_u64()).to_f32() + ((at % 16 / 4).to_f32() + 0.5) / 4.0 - y) / k
+            if shape_at(one, q, sx, sy) == 0 { hits[at] = 1 }
+        }
+    }
+    for p in 0u64..hits.len() / 16 {
+        let n: u32 = 0
+        for j in 0u64..16u64 { n += hits[p * 16 + j].to_u32() }
+        if n == 0 { continue }
+        let i = ((y0.to_u64() + p / w.to_u64()) * out.w.to_u64() + x0.to_u64() + p % w.to_u64()) * 4
+        // Where the bar of the B begins the rest of the letter is there already.
+        let all = std.f32.round(n.to_f32() / 16.0 * 255.0).to_u8()
+        if all <= out.px[i + 3] { continue }
+        out.px[i] = c.b
+        out.px[i + 1] = c.g
+        out.px[i + 2] = c.r
+        out.px[i + 3] = all
+    }
+    x + l[0] * k
+}
+
+/// The whole logo as on the sheet, `h` pixels high and `w` wide: the spider on her tile, and beside
+/// her BLOOD in red above WIDOW, which is light on dark and black on light.
+priv fn lockup(w: u32, h: u32, light: bool) -> Pic {
+    let out = Pic.blank(w, h)
+    let mark = logo_of(h, true, false)
+    for y in 0u64..h.to_u64() {
+        for i in 0u64..h.to_u64() * 4 { out.px[y * w.to_u64() * 4 + i] = mark.px[y * h.to_u64() * 4 + i] }
+    }
+    let s = h.to_f32() / 512.0
+    let k = 1.547550 * s
+    let y = 97.2449 * s
+    // On whole pixels, for sharp stems.
+    let left = std.f32.round(620.0 * s)
+    let x = draw_letter(mut out, LETTER_B, left, y, k, RED)
+    let _ = draw_letter(mut out, LETTER_B_BAR, left, y, k, RED)
+    x = draw_letter(mut out, LETTER_L, x, y, k, RED)
+    x = draw_letter(mut out, LETTER_O, x, y, k, RED)
+    x = draw_letter(mut out, LETTER_O, x, y, k, RED)
+    let _ = draw_letter(mut out, LETTER_D, x, y, k, RED)
+    let c = if light { MARK_INK } else { MARK_BONE }
+    k = 1.4925 * s
+    y = 288.0 * s
+    x = draw_letter(mut out, LETTER_W, left, y, k, c)
+    x = draw_letter(mut out, LETTER_I, x, y, k, c)
+    x = draw_letter(mut out, LETTER_D, x, y, k, c)
+    x = draw_letter(mut out, LETTER_O, x, y, k, c)
+    let _ = draw_letter(mut out, LETTER_W, x, y, k, c)
+    out
+}
+
+test "the whole logo has the spider, BLOOD in red and WIDOW in the ink of the theme" {
+    let p = lockup(1376, 512, false)
+    // A leg, which the small mark lacks; the stem of the B; the I; and the room between the lines.
+    assert p.at(440, 176) == MARK_INK && p.at(634, 150) == RED && p.at(839, 350) == MARK_BONE
+    assert p.px[(270 * 1376 + 839) * 4 + 3] == 0
+    // No seam where the bar of the B meets its stem.
+    for y in 150u64..200u64 { assert p.px[(y * 1376 + 634) * 4 + 3] == 255 }
+    assert lockup(1376, 512, true).at(839, 350) == MARK_INK
+}
+
+test "the logo is a black spider with a red hourglass on a red tile" {
+    for size in [16u32, 32, 64, 256] {
+        let p = logo(size, true)
+        let mid = size / 2
+        // The cut corner is empty, the other one is tile, the hourglass lies on the body.
+        assert p.px[3] == 0 && p.at(size - 1, 1) == RED
+        let small = size < 40
+        assert p.at(mid, if small { size * 6 / 16 } else { size * 55 / 100 }) == RED
+        assert p.at(if small { size * 5 / 16 } else { size * 39 / 100 }, mid) == MARK_INK
+    }
+    assert logo(64, false).px[3] == 0
+}

@@ -1,0 +1,595 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The main window as it is drawn. The page is a small model of the capture itself: the displays
+/// to scale with their own desktop pictures, dimmed the way a capture dims them. The pointer
+/// lights them up, and what is lit and framed is what you get. Under the map are the main action
+/// and this session's captures. While settings are open the map shows a sample that follows them.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum Part { General, Shortcuts, Video, Look }
+
+/// What a global shortcut can do.
+@derive(Copy, Eq)
+pub enum Deed { Region, Display, Again, Read, Film }
+
+/// All of them, in the order their shortcuts are numbered.
+pub const DEEDS: [Deed; 5] = [.Region, .Display, .Again, .Read, .Film]
+
+@derive(Copy, Eq)
+pub enum Switch { FilmSound, FilmMic, FilmPointer, News, Lens, Guides, Windows, Card, Sound, Ready, Swift, Startup, SnipOff, GiveSnip, AtStart }
+
+pub enum HomeMsg {
+    Capture, Film, Paste, Open
+    CopyDisplay { i: u64 }
+    /// Opens settings, or puts them away.
+    Settings
+    Turn { to: Part }
+    Edit { i: u64 }, Copy { i: u64 }, Pin { i: u64 }
+    Mode { m: CaptureMode }
+    Flip { what: Switch }
+    Stay { s: f32 }
+    Rate { to: u32 }
+    CardSize { to: CardSize }
+    Record { d: Deed }, NoRecord
+    Remove { d: Deed, i: u64 }
+    UsualKeys
+    Theme { t: ThemeMode }, Preset { i: u64 }
+    /// A colour's picker opens, or closes when it is open.
+    Pick { i: u64 }
+    Shade { s: f32, v: f32, done: bool }, Hue { h: f32, done: bool }, Hex { text: str }, UsualColour
+    Dim { to: f32, done: bool }, UsualColours
+    File, Quit, Begin
+}
+
+/// A capture under the map.
+@derive(Copy)
+pub struct Tile { id: u64, w: u32, h: u32, at: Option<Area> = .None, pic: ui.ImageId = ui.ImageId.none(), dim: f32 = 0.0 }
+
+/// Something lit on the map: where, and the picture that was taken there.
+@derive(Copy)
+pub struct Lit { at: Area, pic: ui.ImageId = ui.ImageId.none() }
+
+/// How far each step of the sample capture is, on the first run.
+@derive(Copy, Eq)
+pub struct Play { grown: f32 = 1.0, bar: f32 = 1.0, lens: f32 = 1.0, card: f32 = 1.0, to_copy: f32 = 0.0, all: f32 = 1.0 }
+
+pub struct HomeView {
+    k: Look
+    s: Settings
+    /// The window's size and one pixel, in points.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    px: f32 = 1.0
+    buttons: Buttons = Buttons {}
+    screens: Vec<Area> = []
+    main: u64 = 0
+    /// For every display its desktop picture, how far that has come in, and the button to copy it.
+    walls: Vec<ui.ImageId> = []
+    shine: Vec<f32> = []
+    copy: Vec<f32> = []
+    plan: Plan = Plan {}
+    tiles: Vec<Tile> = []
+    /// The capture under the pointer or with the keyboard: the map shows it.
+    hot: Option<u64> = .None
+    newest: Option<Lit> = .None
+    shown: Option<Lit> = .None
+    /// 1 while nobody aims at the map.
+    rest: f32 = 1.0
+    /// The display with the pointer on it, and the pointer in points.
+    over: Option<u64> = .None
+    at: Dot = Dot {}
+    /// The pointer is on one of the copy buttons.
+    on_copy: bool = false
+    /// A region being dragged out on the map.
+    drag: Option<Area> = .None
+    /// The Guide lines setting is being looked at: the sample shows them.
+    guides: bool = false
+    /// The pointer is on the version at the foot of settings.
+    on_about: bool = false
+    /// Settings: 0 closed to 1 open, where they are and how large, and what is on them.
+    open: f32 = 0.0
+    panel: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    z: f32 = 1.0
+    beside: bool = true
+    settings: bool = false
+    part: Part = .General
+    recording: Option<Deed> = .None
+    snip_off: bool = false
+    /// There is a place that knows the newest version.
+    has_news: bool = false
+    /// The colour being changed, where its cell is, and what the picker shows.
+    picking: Option<u64> = .None
+    cell: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    hsv: Hsv = Hsv {}
+    hex_says: str = ""
+    /// The first run.
+    welcome: bool = false
+    play: Play = Play {}
+    give_snip: bool = false
+    at_start: bool = false
+    asked: Vec<HomeMsg> = []
+}
+
+/// The places among the window's pictures: desktop pictures, captures, the two on the map, the
+/// light around the pointer in eight strengths, and the two of the colour picker.
+priv const WALL_SLOT: u32 = 1
+priv const WALLS_MAX: u64 = 12
+priv const TILE_SLOT: u32 = 13
+priv const NEWEST_SLOT: u32 = 19
+priv const SHOWN_SLOT: u32 = 20
+priv const LIGHT_SLOT: u32 = 21
+priv const LIGHTS: u64 = 8
+priv const SHADE_SLOT: u32 = 30
+priv const HUE_SLOT: u32 = 31
+
+priv fn slot_id(n: u32) -> ui.ImageId { match ui.ExternalSlot.new(n) { .Some(s) => ui.ImageId.external(s), .None => ui.ImageId.none() } }
+
+priv fn on_home(mut h: HomeView, move m: HomeMsg, move c: ui.Cmds<HomeMsg>) -> ui.Cmds<HomeMsg> {
+    h.asked.push(move m)
+    c
+}
+
+/// `r` with its edges on whole pixels.
+priv fn snapped(r: ui.Rect, px: f32) -> ui.Rect {
+    let x = std.f32.round(r.x / px) * px
+    let y = std.f32.round(r.y / px) * px
+    box(x, y, std.f32.round(right_of(r) / px) * px - x, std.f32.round(below(r) / px) * px - y)
+}
+
+/// A picture at `r`, which may begin outside of the group it is in.
+priv fn image_at<M>(mut v: ui.View<M>, key: str, r: ui.Rect, id: ui.ImageId, style: ui.StyleId) {
+    if id.is_none() || right_of(r) <= 0.0 || below(r) <= 0.0 { return }
+    v.row(key, ui.Box { w: fixed(right_of(r)), h: fixed(below(r)), align: .End, justify: .End }) { mut v =>
+        v.image_styled("i", ui.Size { w: r.w, h: r.h }, id, style)
+    }
+}
+
+/// The same darkness as `a` laid over a picture by Windows, for a shade the library draws.
+priv fn shade_a(a: f32) -> ui.Color { ui.Color.srgb(0, 0, 0, linear_shade(a)) }
+
+/// A veil of the background over a picture.
+priv fn veil(k: Look, a: f32) -> ui.Color { ui.Color.srgb(k.p.bg.r, k.p.bg.g, k.p.bg.b, if k.p.light { std.f32.pow(a, 2.2) } else { linear_shade(a) }) }
+
+/// The style of a group that is only partly there.
+priv fn partly<M>(mut v: ui.View<M>, a: f32) -> ui.StyleId { if a >= 1.0 { ui.StyleId.none() } else { v.style(ui.Style { opacity: a, group_opacity: true }) } }
+
+/// Where display `i` is on the map.
+pub fn HomeView.display(h: HomeView, i: u64) -> ui.Rect { snapped(h.plan.map.display(h.screens[i]), h.px) }
+
+/// Where a region is on it: a whole display has its own shape.
+pub fn HomeView.region(h: HomeView, a: Area) -> ui.Rect {
+    for i in 0..h.screens.len() { if h.screens[i] == a { return h.display(i) } }
+    let r = snapped(h.plan.map.rect(a), h.px)
+    let w = std.f32.max(r.w, 6.0)
+    let t = std.f32.max(r.h, 6.0)
+    box(r.x + (r.w - w) / 2.0, r.y + (r.h - t) / 2.0, w, t)
+}
+
+/// The made-up capture: just the region in the middle of the main display, moved over to make
+/// room for everything the settings turn on while they are open.
+pub fn HomeView.sample(h: HomeView) -> Area {
+    if h.screens.len() == 0 { return Area {} }
+    let s = h.screens[h.main]
+    let x = (s.w.to_f32() * (0.27 - 0.10 * h.open)).to_i32()
+    let y = (s.h.to_f32() * (0.23 - 0.10 * h.open)).to_i32()
+    area(s.x + x, s.y + y, s.w * 46 / 100, s.h * 46 / 100)
+}
+
+/// The button that copies display `i`, or None where the display is too small for it.
+pub fn HomeView.copy_place(h: HomeView, i: u64, w: f32) -> Option<ui.Rect> {
+    let r = h.display(i)
+    let z = h.plan.k
+    let t = std.f32.round(30.0 * z)
+    let edge = 9.0 * z
+    let b = box(right_of(r) - edge - w, below(r) - edge - t, w, t)
+    if r.w <= w + 24.0 * z || r.h <= t + 24.0 * z { return .None }
+    if h.open > 0.0 && right_of(b) > h.panel.x && below(b) > h.panel.y { return .None }
+    .Some(b)
+}
+
+priv fn draw_home(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let bg = v.style(ui.Style { bg: .Some(k.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        if h.screens.len() > 0 { v.stack("map", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_map(h, mut v) } }
+        if !h.welcome {
+            v.stack("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_actions(h, mut v)
+                draw_recents(h, mut v)
+            }
+        }
+        v.stack("bar", ui.Box { w: .Fill, h: fixed(TITLE_H), style: bg }) { mut v => draw_home_title(h, mut v) }
+        if h.open > 0.0 { draw_panel(h, mut v) }
+        if h.picking is .Some(i) { draw_picker(h, mut v, i) }
+        let top = topmost(mut v)
+        v.stack("tips", ui.Box { w: .Fill, h: .Fill, style: top }) { mut v => draw_tip(mut v, k, h.w, h.h, h.z) }
+    }
+}
+
+priv fn settings_id() -> ui.Id { ui.Id.root().child("root").child("bar").child("settings").child("at") }
+
+priv fn draw_home_title(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    paint_buttons(mut v, k, h.w, h.buttons)
+    draw_logo(mut v)
+    if h.welcome { return }
+    let f = Face { kind: if h.settings { .Normal } else { .Quiet }, icon: .Some(.Settings), label: "Settings", h: 32.0 }
+    let w = button_width(mut v, Face { kind: .Normal, icon: .Some(.Settings), label: "Settings", h: 32.0 })
+    put(mut v, "settings", box(h.w - WINDOW_BUTTONS - w, (TITLE_H - 32.0) / 2.0, w, 32.0), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { w, ..f }, .Settings) }
+}
+
+// ---------------------------------------------------------------------------
+// The map
+// ---------------------------------------------------------------------------
+
+/// A region that is lit just now, on the map.
+priv struct Glow { r: ui.Rect, pic: ui.ImageId, a: f32 }
+
+/// At rest the newest capture is lit where it was taken, or a sample one; the capture you point
+/// at in the row below takes its place, and so does a region being dragged out here.
+priv fn HomeView.glows(h: HomeView) -> Vec<Glow> {
+    let out: Vec<Glow> = []
+    if h.shown is .Some(l) { return [Glow { r: h.region(l.at), pic: l.pic, a: 1.0 }] }
+    if h.rest > 0.0 {
+        if h.newest is .Some(l) { if h.open < 1.0 { out.push(Glow { r: h.region(l.at), pic: l.pic, a: h.rest * (1.0 - h.open) }) } }
+        let a = h.rest * h.play.all * (if h.newest is .Some(_) { h.open } else { 1.0 })
+        if a > 0.0 && h.play.grown > 0.02 {
+            let r = h.region(h.sample())
+            out.push(Glow { r: snapped(box(r.x, r.y, r.w * h.play.grown, r.h * h.play.grown), h.px), pic: ui.ImageId.none(), a })
+        }
+    }
+    if h.drag is .Some(a) { out.push(Glow { r: h.region(a), pic: ui.ImageId.none(), a: 1.0 }) }
+    out
+}
+
+priv fn draw_map(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.plan.k
+    let glows = h.glows()
+    if !h.welcome {
+        // For the keyboard and for screen readers; the mouse is followed by the window itself.
+        put(mut v, "aim", h.plan.map.all(), ui.StyleId.none()) { mut v =>
+            v.on_click(.Capture)
+            v.describe_label("Select a region. Click, or drag one out on this map")
+        }
+    }
+    for i in 0..h.screens.len() { draw_display(h, mut v, i, glows) }
+    for i in 0..glows.len() {
+        let g = glows[i]
+        let style = partly(mut v, g.a)
+        v.stack_at("frame", i, ui.Box { w: .Fill, h: .Fill, style }) { mut v => paint_frame(mut v, k, g.r, 0.8 * z, h.px, false, ink_a(k.p.selection, 210)) }
+    }
+    if h.rest * h.play.all * h.open > 0.0 && h.shown is .None { draw_sample(h, mut v) }
+    v.stack("says", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..h.screens.len() {
+            let s = h.screens[i]
+            let r = h.display(i)
+            if r.w <= 150.0 || r.h <= 60.0 { continue }
+            // On a plate: there can be anything under it.
+            let text = "${s.w} × ${s.h}"
+            let w = std.f32.ceil(v.measure_text(text, sans(12.0 * z)) + 14.0 * z)
+            let t = std.f32.round(23.0 * z)
+            let p = box(r.x + 9.0 * z, below(r) - 9.0 * z - t, w, t)
+            fill(mut v, p, shade_a(0.47), k.round(6.0))
+            words(mut v, p, text, ui.Font.aligned(12.0 * z, ui.FACE_REGULAR, .Center), ink_a(WHITE, 215))
+        }
+    }
+    if h.welcome { return }
+    let label_w = std.f32.ceil(v.measure_text("Copy display", strong(12.5 * z)) + 42.0 * z)
+    for i in 0..h.screens.len() {
+        if h.copy_place(i, label_w) is .Some(b) { draw_copy(h, mut v, i, b) }
+    }
+    // The reading next to the pointer: how large, or where.
+    v.stack("reading", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let all = h.plan.map.all()
+        if h.drag is .Some(a) {
+            let r = h.region(a)
+            let text = "${a.w} × ${a.h}"
+            let t = tag_size(mut v, text, 0.95 * z)
+            let y = if r.y - 30.0 * z > all.y { r.y - 6.0 * z - t.h } else { r.y + 6.0 * z }
+            paint_tag(mut v, k, std.f32.round(r.x), std.f32.round(y), text, 0.95 * z)
+        } else if h.over is .Some(_) && !h.on_copy && h.shown is .None {
+            let d = h.plan.map.desktop(h.at.x, h.at.y)
+            let text = "${d.x}, ${d.y}"
+            let t = tag_size(mut v, text, 0.95 * z)
+            let x = if h.at.x + 110.0 * z > right_of(all) { h.at.x - 14.0 * z - t.w } else { h.at.x + 14.0 * z }
+            let y = if h.at.y + 44.0 * z > below(all) { h.at.y - 14.0 * z - t.h } else { h.at.y + 14.0 * z }
+            paint_tag(mut v, k, std.f32.round(x), std.f32.round(y), text, 0.95 * z)
+        }
+    }
+}
+
+/// One display: its desktop picture under the dim, and what is lit of it.
+priv fn draw_display(h: HomeView, mut v: ui.View<HomeMsg>, i: u64, glows: [Glow]) {
+    let k = h.k
+    let d = h.display(i)
+    let wall = h.walls[i]
+    let shine = h.shine[i]
+    let plain = v.style(ui.Style { bg: .Some(if k.p.light { k.line_strong } else { k.surface_hi }), radius: k.round(DISPLAY_R), clip_children: true })
+    let coming = partly(mut v, shine)
+    v.stack_at("display", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: d.x, top: d.y } }) { mut v =>
+        v.stack("at", ui.Box { w: fixed(d.w), h: fixed(d.h), style: plain }) { mut v =>
+            v.decorative()
+            image_at(mut v, "wall", box(0.0, 0.0, d.w, d.h), wall, coming)
+            v.stack("dim", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_dim(h, mut v, i, d) }
+            for n in 0..glows.len() {
+                let g = glows[n]
+                // What of it is on this display.
+                let x = std.f32.max(g.r.x, d.x)
+                let y = std.f32.max(g.r.y, d.y)
+                let q = box(x, y, std.f32.min(right_of(g.r), right_of(d)) - x, std.f32.min(below(g.r), below(d)) - y)
+                if q.w <= 0.0 || q.h <= 0.0 { continue }
+                let part = v.style(ui.Style { bg: .Some(if k.p.light { k.line_strong } else { k.surface_hi }), clip_children: true, opacity: g.a, group_opacity: g.a < 1.0 })
+                v.stack_at("lit", n, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: q.x - d.x, top: q.y - d.y } }) { mut v =>
+                    v.stack("at", ui.Box { w: fixed(q.w), h: fixed(q.h), style: part }) { mut v =>
+                        if g.pic.is_none() {
+                            image_at(mut v, "wall", box(d.x - q.x, d.y - q.y, d.w, d.h), wall, coming)
+                        } else {
+                            image_at(mut v, "pic", box(g.r.x - q.x, g.r.y - q.y, g.r.w, g.r.h), g.pic, ui.StyleId.none())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The dim over display `i`, with the light the pointer brings along.
+priv fn draw_dim(h: HomeView, mut v: ui.View<HomeMsg>, i: u64, d: ui.Rect) {
+    // As a picture has it, so that the light has no edge.
+    let dim = ui.Color.srgb(0, 0, 0, (linear_shade(h.k.shade()) * 255.0 + 0.5).to_u8().to_f32() / 255.0)
+    let level = std.f32.round((1.0 - h.rest) * LIGHTS.to_f32()).to_u64()
+    let here = h.over is .Some(o) && o == i && h.drag is .None && h.shown is .None && level > 0
+    if !here {
+        fill(mut v, box(0.0, 0.0, d.w, d.h), dim, 0.0)
+        return
+    }
+    let z = h.plan.k
+    let reach = std.f32.round(std.f32.clamp(std.f32.min(d.w, d.h) * 0.72, 70.0 * z, 190.0 * z) / h.px) * h.px
+    let r = snapped(box(h.at.x - d.x - reach, h.at.y - d.y - reach, reach * 2.0, reach * 2.0), h.px)
+    // Around the light, then the light itself: a hole in the dim with a soft edge.
+    fill(mut v, box(0.0, 0.0, d.w, r.y), dim, 0.0)
+    fill(mut v, box(0.0, below(r), d.w, d.h - below(r)), dim, 0.0)
+    let top = std.f32.max(r.y, 0.0)
+    let high = std.f32.min(below(r), d.h) - top
+    fill(mut v, box(0.0, top, r.x, high), dim, 0.0)
+    fill(mut v, box(right_of(r), top, d.w - right_of(r), high), dim, 0.0)
+    image_at(mut v, "light", r, slot_id(LIGHT_SLOT + level.to_u32() - 1), ui.StyleId.none())
+}
+
+/// The light around the pointer in its eight strengths, as pictures: the dim, thinner towards the
+/// middle.
+priv fn light_pics(shade: f32) -> Vec<Pic> {
+    let n: u32 = 160
+    let far: [f32; 7] = [0.0, 0.18, 0.36, 0.54, 0.70, 0.86, 1.0]
+    let lit: [f32; 7] = [1.0, 0.97, 0.84, 0.60, 0.34, 0.12, 0.0]
+    // How far out every pixel is, 255 for outside.
+    let away = std.Vec.zeroed_u8(n.to_u64() * n.to_u64())
+    for y in 0..n { for x in 0..n {
+        let r = std.f32.hypot(x.to_f32() - 79.5, y.to_f32() - 79.5) / 79.5
+        away[(y * n + x).to_u64()] = std.f32.min(r * 254.0 + 0.5, 255.0).to_u8()
+    } }
+    let out: Vec<Pic> = []
+    for level in 1u64..LIGHTS + 1 {
+        let strength = level.to_f32() / LIGHTS.to_f32()
+        let to: [u8; 256] = [0u8; 256]
+        for d in 0u64..256u64 {
+            let r = std.f32.min(d.to_f32() / 254.0, 1.0)
+            let i: u64 = 0
+            while i < 5 && r > far[i + 1] { i += 1 }
+            let b = lit[i] + (lit[i + 1] - lit[i]) * (r - far[i]) / (far[i + 1] - far[i])
+            to[d] = (linear_shade(shade * (1.0 - b * strength)) * 255.0 + 0.5).to_u8()
+        }
+        let p = Pic.blank(n, n)
+        for i in 0..away.len() { p.px[i * 4 + 3] = to[away[i].to_u64()] }
+        out.push(move p)
+    }
+    out
+}
+
+priv fn draw_copy(h: HomeView, mut v: ui.View<HomeMsg>, i: u64, b: ui.Rect) {
+    let k = h.k
+    let z = h.plan.k
+    let s = h.screens[i]
+    let style = v.style(ui.Style { bg: .Some(k.raised), hover_bg: .Some(k.surface_hi), pressed_bg: .Some(k.line_strong), radius: k.round(R_CTRL), opacity: h.copy[i], pressed_opacity: .Some(1.0) })
+    v.stack_at("copy", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.round(b.x), top: std.f32.round(b.y) } }) { mut v =>
+        v.stack("at", ui.Box { w: fixed(b.w), h: fixed(b.h), style }) { mut v =>
+            v.on_click(.CopyDisplay { i })
+            v.describe_label("Copy display ${i + 1}, ${s.w} by ${s.h}")
+            let id = v.scope_id()
+            if v.hover_within(id) && h.copy[i] > 0.0 { tell_tip(k, id, "Copy all of this display", if h.s.display_keys.len() > 0 { h.s.display_keys[0].text() } else { "" }) }
+            words(mut v, box(32.0 * z, 0.0, b.w, b.h), "Copy display", strong(12.5 * z), k.text)
+            put(mut v, "i", box(11.5 * z, (b.h - 15.0 * z) / 2.0, 15.0 * z, 15.0 * z), ui.StyleId.none()) { mut v => glyph(mut v, "g", .Copy, 15.0 * z, k.text, k.square) }
+        }
+    }
+}
+
+/// What the settings turn on around the sample capture, in miniature: guide lines, the bar, the
+/// magnifier and the card.
+priv fn draw_sample(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let d = h.display(h.main)
+    let u = std.f32.clamp(d.w / 400.0, 0.55, 1.7)
+    let r = h.region(h.sample())
+    let r = if h.play.grown > 0.02 { box(r.x, r.y, r.w * h.play.grown, r.h * h.play.grown) } else { box(r.x, r.y, 0.0, 0.0) }
+    let x = right_of(r)
+    let y = below(r)
+    let by = h.rest * h.play.all * h.open
+    if h.guides && h.s.guides {
+        v.stack("guides", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let c = ink_a(WHITE, (by * 110.0).to_u8())
+            fill(mut v, box(d.x, std.f32.round(y), d.w, h.px), c, 0.0)
+            fill(mut v, box(std.f32.round(x), d.y, h.px, d.h), c, 0.0)
+        }
+    }
+    let bar = box(r.x + r.w / 2.0 - 52.0 * u, y + 8.5 * u, 104.0 * u, 17.0 * u)
+    let copy = box(right_of(bar) - 37.0 * u, bar.y + 3.0 * u, 23.0 * u, 11.0 * u)
+    if h.play.bar > 0.0 && h.s.capture_mode == .ActionBar {
+        plate(mut v, k, "little-bar", bar, 5.0 * u, by * h.play.bar) { mut v =>
+            let mid = bar.h / 2.0
+            word(mut v, 8.0 * u, mid, 19.0 * u, u, k.text)
+            word(mut v, 37.0 * u, mid, 9.0 * u, u, k.dim)
+            word(mut v, 51.0 * u, mid, 9.0 * u, u, k.dim)
+            fill(mut v, box(copy.x - bar.x, copy.y - bar.y, copy.w, copy.h), k.accent, k.round(3.0 * u))
+            word(mut v, copy.x - bar.x + 5.5 * u, mid, 12.0 * u, u, k.on_accent)
+            word(mut v, bar.w - 9.5 * u, mid, 4.0 * u, u, k.dim)
+        }
+    }
+    let wall = h.walls[h.main]
+    if h.play.lens > 0.0 && h.s.magnifier {
+        let size = 38.0 * u
+        let g = box(x + 29.0 * u - size / 2.0, y + 21.0 * u - size / 2.0, size, size)
+        plate(mut v, k, "little-lens", grown(g, 2.0 * u), size / 2.0 + 2.0 * u, by * h.play.lens) { mut v =>
+            let glass = v.style(ui.Style { bg: .Some(k.surface_hi), radius: k.round(size / 2.0), clip_children: true })
+            put(mut v, "glass", box(2.0 * u, 2.0 * u, size, size), glass) { mut v =>
+                // Closer than the map shows it: the same picture, a few times larger.
+                image_at(mut v, "wall", box(size / 2.0 - (x - d.x) * 3.5, size / 2.0 - (y - d.y) * 3.5, d.w * 3.5, d.h * 3.5), wall, ui.StyleId.none())
+                v.stack("cell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    let c = 4.5 * u
+                    let _ = v.paint_rect(ui.PaintRect { at: grown(box((size - c) / 2.0, (size - c) / 2.0, c, c), 1.2 * u), fill: ui.Color.clear(), radius: 0.0, border_w: 1.2 * u, border_color: k.selection })
+                }
+            }
+        }
+    }
+    if h.play.card > 0.0 && h.s.toast {
+        // As large as it is set to be.
+        let u = u * h.s.toast_size.z() / 1.2
+        let c = box(right_of(d) - 90.0 * u, below(d) - 37.0 * u, 82.0 * u, 29.0 * u)
+        plate(mut v, k, "little-card", c, 5.0 * u, by * h.play.card) { mut v =>
+            word(mut v, 46.0 * u, 6.5 * u, 16.0 * u, u, k.text)
+            word(mut v, 46.0 * u, 11.5 * u, 24.0 * u, u, k.faint)
+            fill(mut v, box(46.0 * u, 18.0 * u, 32.0 * u, 7.0 * u), k.surface_hi, 2.0 * u)
+            let w = 38.0 * u
+            let t = 21.0 * u
+            let pic = v.style(ui.Style { bg: .Some(k.surface_hi), radius: k.round(3.0 * u), clip_children: true })
+            put(mut v, "pic", box(4.0 * u, 4.0 * u, w, t), pic) { mut v =>
+                if r.w > 1.0 && r.h > 1.0 { image_at(mut v, "wall", box((d.x - r.x) * w / r.w, (d.y - r.y) * t / r.h, d.w * w / r.w, d.h * t / r.h), wall, ui.StyleId.none()) }
+            }
+        }
+    }
+    if h.play != (Play {}) {
+        // The pointer doing it.
+        let px = x + (copy.x + copy.w / 2.0 - x) * h.play.to_copy
+        let py = y + (copy.y + copy.h / 2.0 - y) * h.play.to_copy
+        let style = partly(mut v, by)
+        put(mut v, "pointer", box(px, py, 12.0 * u, 17.0 * u), style) { mut v =>
+            v.canvas("p", ui.Size { w: 12.0 * u, h: 17.0 * u }) { mut c, _ =>
+                let a = ui.canvas.Pt.new(0.5, 0.5)
+                let b = ui.canvas.Pt.new(0.5, 15.5 * u)
+                let e = ui.canvas.Pt.new(4.4 * u, 11.9 * u)
+                let f = ui.canvas.Pt.new(10.8 * u, 11.3 * u)
+                c.tri_solid(a, b, e, ink(WHITE), 0u32)
+                c.tri_solid(a, e, f, ink(WHITE), 0u32)
+                let st = ui.canvas.StrokeStyle { width: 1.0, ink: ink(BLACK) }
+                c.line(a, b, st)
+                c.line(b, e, st)
+                c.line(e, f, st)
+                c.line(f, a, st)
+            }
+        }
+    }
+}
+
+/// A small raised card at `r`, partly there.
+@inline
+priv fn plate(mut v: ui.View<HomeMsg>, k: Look, key: str, r: ui.Rect, radius: f32, a: f32, body: |mut ui.View<HomeMsg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(k.raised), radius: k.round(radius), shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.43, opacity: a, group_opacity: a < 1.0 })
+    put(mut v, key, r, style) { mut v => body(mut v) }
+}
+
+/// A line of text in miniature.
+priv fn word(mut v: ui.View<HomeMsg>, x: f32, y: f32, w: f32, u: f32, c: ui.Color) { fill(mut v, box(x, y - 1.3 * u, w, 2.6 * u), c, 1.0) }
+
+// ---------------------------------------------------------------------------
+// Under it
+// ---------------------------------------------------------------------------
+
+/// The main action with its shortcut, and the other ways to get a picture in.
+priv fn draw_actions(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.plan.k
+    let r = h.plan.actions
+    let main = Face { kind: .Primary, icon: .Some(.Aim), label: "Select a region", h: 40.0, z }
+    let w = button_width(mut v, main)
+    put(mut v, "main", box(std.f32.round(r.x), std.f32.round(r.y), w, 40.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, main, .Capture) }
+    // The last word ends where the pictures do; its button goes on a little further.
+    let open = Face { kind: .Quiet, icon: .Some(.Picture), label: "Open image…", h: 36.0, z }
+    let paste = Face { kind: .Quiet, icon: .Some(.Paste), label: "Paste", says: "Edit the image on the clipboard", keys: "Ctrl+V", h: 36.0, z }
+    let wo = button_width(mut v, open)
+    let wp = button_width(mut v, paste)
+    let y = std.f32.round(r.y + 2.0 * z)
+    let xo = std.f32.round(right_of(r) + 10.0 * z - wo)
+    let xp = std.f32.round(xo - 4.0 * z - wp)
+    let film = Face { kind: .Quiet, icon: .Some(.Record), label: "Record", says: "Record an area as a video", keys: if h.s.film_keys.len() > 0 { h.s.film_keys[0].text() } else { "" }, h: 36.0, z }
+    let wv = button_width(mut v, film)
+    let xv = std.f32.round(xp - 4.0 * z - wv)
+    put(mut v, "film", box(xv, y, wv, 36.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, film, .Film) }
+    put(mut v, "paste", box(xp, y, wp, 36.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, paste, .Paste) }
+    put(mut v, "open", box(xo, y, wo, 36.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { says: "Or drop one anywhere on this window", ..open }, .Open) }
+
+    // As many of the shortcuts as there is room for.
+    v.stack("keys", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let x = r.x + w + 14.0 * z
+        let mid = r.y + 20.0 * z
+        for i in 0..h.s.region_keys.len() {
+            let combo = h.s.region_keys[i].text()
+            let or: f32 = if i > 0 { 28.0 * z } else { 0.0 }
+            let need = keys_width(mut v, combo, z) + or
+            if x + need > xv - 16.0 * z { break }
+            if i > 0 {
+                words(mut v, box(x, mid - 10.0, or - 6.0 * z, 20.0), "or", ui.Font.aligned(13.0 * z, ui.FACE_REGULAR, .Center), k.faint)
+                x += or - 4.0 * z
+            }
+            x = paint_keys(mut v, k, x, mid, combo, z, k.surface, k.dim) + 10.0 * z
+        }
+    }
+}
+
+priv fn tile_id(i: u64) -> ui.Id { ui.Id.root().child("root").child("page").child("tile").index(i).child("at") }
+
+/// This session's captures, newest first, in their own shapes. The one you point at stays lit,
+/// shows where it was taken on the map, and offers to be copied or pinned; a click opens it.
+priv fn draw_recents(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.plan.k
+    let head = h.plan.head
+    let line = box(head.x, head.y, head.w, 18.0 * z)
+    let right = ui.Font.aligned(13.0 * z, ui.FACE_REGULAR, .Right)
+    v.stack("head", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if h.tiles.len() == 0 {
+            words(mut v, line, "What you capture shows up here until Blood Widow quits.", sans(13.0 * z), k.faint)
+        } else {
+            words(mut v, line, "Recent", strong(13.5 * z), k.text)
+            match h.hot {
+                .Some(i) => if i < h.tiles.len() { words(mut v, line, "${h.tiles[i].w} × ${h.tiles[i].h}, click to edit", right, k.dim) }
+                .None => words(mut v, line, "Kept until Blood Widow quits", right, k.faint)
+            }
+        }
+    }
+    let n = std.num.min<u64>(h.tiles.len(), h.plan.tiles.len())
+    for i in 0..n {
+        let t = h.tiles[i]
+        let r = snapped(h.plan.tiles[i], h.px)
+        let style = v.style(ui.Style { bg: .Some(k.surface), radius: k.round(R_CTRL), clip_children: true })
+        v.stack_at("tile", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+            v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h), style }) { mut v =>
+                v.on_click(.Edit { i })
+                v.describe_label("Edit capture ${i + 1}, ${t.w} by ${t.h}")
+                image_at(mut v, "pic", box(0.0, 0.0, r.w, r.h), t.pic, ui.StyleId.none())
+                // The others step back.
+                if t.dim > 0.0 { v.stack("dim", ui.Box { w: .Fill, h: .Fill }) { mut v => fill(mut v, box(0.0, 0.0, r.w, r.h), veil(k, t.dim * 0.55), 0.0) } }
+            }
+        }
+        if h.hot is .Some(o) { if o == i {
+            let b = std.f32.round(std.f32.min(28.0 * z, (r.w - 12.0) / 2.0))
+            let bg = v.style(ui.Style { bg: .Some(k.raised), radius: k.round(R_CTRL) })
+            put(mut v, "offers", box(right_of(r) - 5.0 * z - b * 2.0, r.y + 5.0 * z, b * 2.0, b), bg) { mut v =>
+                v.row("row", ui.Box {}) { mut v =>
+                    button(mut v, "copy", k, Face { kind: .Quiet, icon: .Some(.Copy), says: "Copy", h: b, icon_size: std.f32.round(b * 0.53), on_panel: true }, .Copy { i })
+                    button(mut v, "pin", k, Face { kind: .Quiet, icon: .Some(.Pin), says: "Pin to screen", h: b, icon_size: std.f32.round(b * 0.53), on_panel: true }, .Pin { i })
+                }
+            }
+        } }
+    }
+}

@@ -1,0 +1,883 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The capture screen's window. It covers all displays, stays hidden with its first frame
+/// already drawn, and is only shown when a capture starts: all that is left to do then is
+/// freezing the picture underneath.
+namespace bloodwidow
+
+pub struct Overlay {
+    pane: Pane<StageMsg>
+    stage: Stage
+    lens: Lens = Lens {}
+    cells: Vec<Rgb> = []
+    /// On the screen.
+    live: bool = false
+    /// The frozen pixels can't be read yet, since then.
+    waiting: bool = false
+    since: u64 = 0
+    /// When the picture was frozen (for the trace), and when the last capture was closed.
+    frozen: u64 = 0
+    /// How long finding the windows took (for the trace).
+    listing: u64 = 0
+    closed: u64 = 0
+    /// When the steps of the last closing were done: picture cut out, frozen picture let go of,
+    /// window emptied, window waiting again.
+    cut_at: u64 = 0
+    /// The window is closed but not yet emptied and waiting again: `tidy` has that to do.
+    owed: bool = false
+    thawed_at: u64 = 0
+    cleaned_at: u64 = 0
+    armed_at: u64 = 0
+    moved: bool = false
+    /// The pointer has moved since the last frame.
+    follows: bool = false
+    /// The pointer is in the frame on the screen, so Windows' own can go.
+    pointed: bool = false
+    /// The time a frame is given (see `HEAD_START`): more after refreshes were missed.
+    head: u64 = HEAD_START
+    /// Goes up with every missed refresh and down with every one that was met.
+    slips: u32 = 0
+    /// The colour to copy, for whoever has the clipboard.
+    colour: Option<Rgb> = .None
+    /// The area of the last capture, to select it again.
+    last: Option<Area> = .None
+    /// A test copy: the pointer is where the messages say.
+    trial: bool = false
+    /// Never takes the keyboard (for timing on a desktop someone is working at).
+    quiet: bool = false
+    /// Windows' own pointer is the pointer of a capture, with the magnifier on it (see ride.blood).
+    /// Not in a test, where the mouse is made up; a test can ask for it all the same.
+    rides: bool = false
+    rider: Rider
+    /// The window waits shown but cloaked: Windows has everything for it and only leaves it out of
+    /// the picture, so that it is up in a fraction of the time a hidden window takes. Nothing of it
+    /// can be seen or clicked meanwhile, like a window on another virtual desktop.
+    armed: bool = false
+    /// Whether it may wait like that at all.
+    arms: bool = true
+    /// A test's stand-in that is uncloaked in place of the window, which nobody is to see.
+    twin: u64 = 0
+    /// Whether it had to be brought to the top at the last capture, past other windows.
+    passed: bool = false
+    /// The window is uncloaked by another thread while the pictures are put in, not after.
+    beside: bool = true
+    /// That thread has been set on it for this capture.
+    ahead: bool = false
+    /// The window has been put where it waits since `Freezer.settle` was last called.
+    fresh: bool = false
+}
+
+/// How long before the display's next refresh a frame has to be on its way. Measured with two
+/// displays of 160 Hz: with less than this some refreshes are missed, and that stutters.
+priv const HEAD_START: u64 = 4_600_000
+
+/// How many microseconds of a refresh of `refresh` nanoseconds can pass before the pointer is read,
+/// when drawing needs `head` of them.
+priv fn late_for(refresh: u64, head: u64) -> u32 {
+    if refresh <= head { 0 } else { ((refresh - head) / 1000).to_u32() }
+}
+
+test "the pointer is read as late as the display allows" {
+    assert late_for(6_100_000, HEAD_START) == 1500 && late_for(16_600_000, HEAD_START) == 12000
+    assert late_for(4_100_000, HEAD_START) == 0 && late_for(0, HEAD_START) == 0
+}
+
+/// Nowhere: the pointer's place in the frame that waits for the next capture.
+priv const AWAY: Spot = Spot { x: -40000, y: -40000 }
+
+/// The library's own place for the magnifier's picture; displays drawn from memory follow it.
+priv fn lens_image() -> ui.ImageId {
+    match ui.ExternalSlot.new(1) { .Some(slot) => ui.ImageId.external(slot), .None => ui.ImageId.none() }
+}
+
+pub fn Overlay.open(mut f: Freezer, k: Look, trial: bool, quiet: bool) -> Option<Overlay> needs { Sys, ui.WindowHost } {
+    let b = f.bounds
+    let sf = Win.dpi_system().to_f32() / 96.0
+    let mode = if quiet { ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .NonActivating, ignores_mouse: true } } else { ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .Activating } }
+    let .Some(p) = Pane.open<StageMsg>(b.w.to_f32() / sf, b.h.to_f32() / sf, "Blood Widow", k.p.light, mode) else { return .None }
+    let _ = load_fonts(mut p.sh)
+    let o = Overlay { pane: move p, stage: Stage { k }, trial, quiet, rides: !trial && !quiet, rider: Rider.new() }
+    o.stage.k.tips = o.pane.tips
+    o.stage.still = animations_off()
+    o.cells = std.Vec.filled(225, BLACK)
+    // Composed but never seen, or not at all.
+    if quiet && !cloak(o.pane.window) {
+        o.pane.close()
+        return .None
+    }
+    hook_pointer(o.pane.window, trial)
+    // No round corners and no opening animation.
+    let _ = window_trait(o.pane.window, 33, 1)
+    let _ = window_trait(o.pane.window, 3, 1)
+    o.fit(f)
+    let _ = f.attach(o.pane.window)
+    o.clean()
+    o.arm()
+    .Some(o)
+}
+
+/// Puts the window exactly over all displays and works out its scale.
+pub fn Overlay.fit(mut o: Overlay, f: Freezer) needs { Sys, ui.WindowHost } {
+    let b = f.bounds
+    // Where the scale becomes another one on the way, Windows has the window take another size.
+    for _ in 0u32..3u32 {
+        if o.covers(b) { break }
+        let _ = Win.place(o.pane.window, -1, b.x, b.y, b.w, b.h, 0x0010)
+    }
+    let scale = o.pane.scale()
+    o.pane.at_scale(scale)
+    o.stage.px = 1.0 / scale
+    o.stage.bounds = b
+    o.stage.screens = []
+    o.stage.scales = []
+    for s in f.screens {
+        o.stage.screens.push(s.rect)
+        o.stage.scales.push(s.scale * o.stage.px)
+    }
+    // Pictures of displays that are up stay up.
+    if o.stage.flats.len() == f.screens.len() { return }
+    o.stage.flats = []
+    for _ in 0..f.screens.len() { o.stage.flats.push(ui.ImageId.none()) }
+}
+
+priv fn Overlay.covers(o: Overlay, b: Area) -> bool needs { Win } {
+    let r = Rect {}
+    let _ = Win.window_rect(o.pane.window, mut r)
+    r.area() == b
+}
+
+/// Whether it still lies over the displays as they are, with everything as large as Windows has it.
+pub fn Overlay.fits(o: Overlay, f: Freezer) -> bool needs { Win } {
+    if !o.covers(f.bounds) || o.stage.px != 1.0 / o.pane.scale() || o.stage.scales.len() != f.screens.len() { return false }
+    for i in 0..f.screens.len() { if o.stage.scales[i] != f.screens[i].scale * o.stage.px { return false } }
+    true
+}
+
+/// Gets ready for the next capture, which starts with only the dim. The window then has no pictures
+/// of its own, which for all displays together would take some hundred megabytes: Windows
+/// stretches a single dark pixel over everything until the tools are drawn.
+pub fn Overlay.clean(mut o: Overlay) needs { Sys, ui.WindowHost } {
+    let s = Stage { k: o.stage.k, px: o.stage.px, still: o.stage.still, bounds: o.stage.bounds, ..Stage { k: o.stage.k } }
+    s.screens = std.mem.replace(mut o.stage.screens, [])
+    s.scales = std.mem.replace(mut o.stage.scales, [])
+    s.flats = std.mem.replace(mut o.stage.flats, [])
+    for i in 0..s.flats.len() { s.flats[i] = ui.ImageId.none() }
+    s.sel.cursor = AWAY
+    s.lens = lens_image()
+    o.stage = s
+    o.pane.dirty = true
+    o.pane.ticking = false
+    o.pull(0)
+    // The library shows a window only once it has drawn something in it.
+    if o.pane.frames == 0 {
+        let _ = o.pane.draw(o.stage, false, draw_stage)
+        o.pull(0)
+    }
+    if Win.rest(o.pane.window, o.stage.k.p.shade.to_u32() << 24) == 0 {
+        let _ = o.pane.draw(o.stage, false, draw_stage)
+        o.pull(0)
+    }
+}
+
+/// Lets the library hear what Windows has for this window, without acting on it.
+priv fn Overlay.pull(mut o: Overlay, wait: u64) needs { ui.WindowHost } {
+    let evs = no_events()
+    let n = o.pane.sh.poll_window(wait, mut evs, mut o.pane.scene, ui.OutlineText {})
+    for i in 0..n {
+        if evs[i].kind == ui.engine.EV_RESIZE { let _ = o.pane.route(mut o.stage, evs[i], draw_stage, on_stage) }
+    }
+}
+
+/// A capture right after another one must not show the tools of the first: Windows takes a frame
+/// or two to put the desktop back.
+pub fn Overlay.clear(o: Overlay) needs { Win } {
+    if o.closed == 0 || std.perf.now_ns() > o.closed + 60_000_000 { return }
+    let _ = Win.dwm_flush()
+    let _ = Win.dwm_flush()
+}
+
+/// Freezes all displays and opens over them. False when nothing could be read.
+pub fn Overlay.begin(mut o: Overlay, mut f: Freezer, s: Settings) -> bool needs { Sys, ui.WindowHost } {
+    if o.owed { o.tidy(mut f) }
+    o.clear()
+    // Over a game the window waits hidden. Its display's next picture takes a few milliseconds
+    // to come once the held one is given back: time enough to put the window in place.
+    if !o.armed && f.holding() {
+        f.release()
+        o.arm()
+    }
+    // Uncloaking takes Windows a sixth of a millisecond. Another thread does it while this one
+    // puts the pictures in, starting the moment they are taken. Not where a display's picture
+    // has to be drawn into the window itself: that takes longer, and the window waits for it.
+    f.reveal = if o.beside && o.armed && f.layered() && o.covers(f.bounds) { if o.quiet { o.twin } else { o.pane.window } } else { 0 }
+    let got = f.grab()
+    o.ahead = f.reveal != 0
+    f.reveal = 0
+    if !got {
+        if o.ahead {
+            // Nothing to show after all.
+            let _ = Proc.beside_uncloaked()
+            o.ahead = false
+            let _ = cloak(if o.quiet { o.twin } else { o.pane.window })
+        }
+        f.thaw()
+        return false
+    }
+    // Displays the layer under the window can't show are drawn before anything comes up.
+    let flat = false
+    for i in 0..f.screens.len() { if f.screens[i].flat { flat = o.show_flat(mut f, i) || flat } }
+    if flat {
+        o.pane.dirty = true
+        let _ = o.pane.draw(o.stage, false, draw_stage)
+    }
+    let b = f.bounds
+    o.frozen = std.perf.now_ns()
+    let now = o.raise(b)
+    f.follow()
+    // Waiting a millisecond takes up to 16 otherwise.
+    let _ = Win.finer_clock(1)
+    o.live = true
+    o.stage.sel = Selecting { bounds: b, instant: s.capture_mode == .Instant, cursor: o.pointer() }
+    o.stage.guides = s.guides
+    o.stage.magnifier = s.magnifier
+    o.stage.opened = now
+    o.waiting = true
+    o.since = now
+    o.slips = 0
+    // What slowed the card down may be over.
+    o.head = std.num.max<u64>(o.head - 250_000, HEAD_START)
+    o.pane.dirty = true
+    if !o.quiet { take_keyboard(o.pane.window, o.trial) }
+    // A pointer the user has made larger is stretched by Windows, and the magnifier would be too.
+    o.stage.rides = o.rides && s.windows_pointer && Proc.pointer_base() == 32
+    o.rider.forget()
+    // What can be picked with a click. The picture is up by now, so nobody waits for this.
+    let asked = std.perf.now_ns()
+    if s.windows { o.stage.windows = windows_now(o.pane.window) }
+    o.listing = std.perf.now_ns() - asked
+    o.aim()
+    o.point()
+    true
+}
+
+/// The places of all windows, the one in front first.
+priv fn windows_now(skip: u64) -> Vec<Area> needs { Win } {
+    let room = [Rect {}; 256]
+    let n = Win.windows(mut room, 256, skip).to_u64()
+    let out: Vec<Area> = []
+    for i in 0..n { out.push(room[i].area()) }
+    out
+}
+
+/// Finds the window under the pointer.
+priv fn Overlay.aim(mut o: Overlay) {
+    if o.stage.sel.dragging() { return }
+    o.stage.sel.hover = if o.stage.sel.sel is .Some(_) || o.stage.over_bar { .None } else { window_under(o.stage.windows, o.stage.bounds, o.stage.sel.cursor) }
+}
+
+/// Hands this display's picture to the library, for `draw_stage` to draw.
+priv fn Overlay.show_flat(mut o: Overlay, mut f: Freezer, i: u64) -> bool needs { Sys, ui.WindowHost } {
+    let .Some(slot) = ui.ExternalSlot.new(i.to_u32() + 2) else { return false }
+    let r = f.screens[i].rect
+    let p = f.cut(r)
+    if !o.pane.sh.upload_external(slot, p.px, r.w.to_u64(), r.h.to_u64(), .Bgra8) { return false }
+    o.stage.flats[i] = ui.ImageId.external(slot)
+    true
+}
+
+/// Closes it and gives back the part of the picture that was asked for, with the window ready for
+/// the next capture.
+pub fn Overlay.end(mut o: Overlay, mut f: Freezer, want: Option<Area>) -> Option<Pic> needs { Sys, ui.WindowHost } {
+    let pic = o.close(mut f, want)
+    o.tidy(mut f)
+    pic
+}
+
+/// Closes it and gives back the part of the picture that was asked for, as soon as that is cut
+/// out. The window is out of sight and the frozen picture let go of; emptying the window and
+/// having it wait again takes three more milliseconds, which are `tidy`'s: the picture can be on
+/// its way to the clipboard meanwhile.
+pub fn Overlay.close(mut o: Overlay, mut f: Freezer, want: Option<Area>) -> Option<Pic> needs { Sys, ui.WindowHost } {
+    // Out of the way first: everything after this can take its time. Windows' pointer comes back
+    // with it.
+    o.pointed = false
+    o.plain_pointer(0)
+    let _ = Win.show(o.pane.window, 0)
+    o.closed = std.perf.now_ns()
+    if o.live { let _ = Win.coarser_clock(1) }
+    o.live = false
+    o.waiting = false
+    let pic: Option<Pic> = match want {
+        .Some(a) => {
+            o.settle(mut f, GIVE_UP)
+            .Some(f.cut(a))
+        }
+        .None => .None
+    }
+    o.cut_at = std.perf.now_ns()
+    f.thaw()
+    o.thawed_at = std.perf.now_ns()
+    o.owed = true
+    pic
+}
+
+/// What `close` left to do: the window is emptied and waits for the next capture again.
+pub fn Overlay.tidy(mut o: Overlay, mut f: Freezer) needs { Sys, ui.WindowHost } {
+    if !o.owed || o.live { return }
+    o.owed = false
+    for i in 0..o.stage.flats.len() {
+        if !o.stage.flats[i].is_none() { if ui.ExternalSlot.new(i.to_u32() + 2) is .Some(slot) { o.pane.sh.clear_external(slot) } }
+    }
+    o.clean()
+    o.cleaned_at = std.perf.now_ns()
+    o.arm()
+    f.settle()
+    o.fresh = false
+    o.armed_at = std.perf.now_ns()
+}
+
+/// Has the hidden window wait shown and cloaked, once it has nothing but the dim in it. It takes
+/// no keyboard and no mouse like that; if Windows won't cloak it, it stays hidden as before.
+pub fn Overlay.arm(mut o: Overlay) needs { Win } {
+    if o.twin != 0 { let _ = cloak(o.twin) }
+    if o.armed || !o.arms || o.live { return }
+    if !cloak(o.pane.window) {
+        if !o.quiet { let _ = uncloak(o.pane.window) }
+        return
+    }
+    o.armed = Win.place(o.pane.window, -1, 0, 0, 0, 0, 0x0053) != 0
+    o.fresh = true
+    if !o.armed && !o.quiet { let _ = uncloak(o.pane.window) }
+}
+
+/// Hides the window as it used to wait: nothing of the program is on the desktop then, in any way.
+pub fn Overlay.disarm(mut o: Overlay) needs { Win } {
+    if !o.armed || o.live { return }
+    o.armed = false
+    let _ = Win.show(o.pane.window, 0)
+    if !o.quiet { let _ = uncloak(o.pane.window) }
+}
+
+/// How the window waits for the next capture. While a display's picture is held back, a game or a
+/// film is on it: nothing is to lie over that, not even a window Windows leaves out, and the wait
+/// for the display's next picture is what takes the time then anyway.
+pub fn Overlay.heed(mut o: Overlay, held: bool) needs { Win } {
+    if held { o.disarm() } else { o.arm() }
+}
+
+/// Brings the window up over everything, with the frozen picture in it, and says when it was up.
+priv fn Overlay.raise(mut o: Overlay, b: Area) -> u64 needs { Win, Proc } {
+    if o.armed && o.covers(b) {
+        o.armed = false
+        // Whatever lies above it and can be seen is passed afterwards: it looks the same in the
+        // frozen picture as it does above it, and passing it takes longer than everything else.
+        let top = Proc.on_top(o.pane.window) != 0
+        let up = if o.ahead { Proc.beside_uncloaked() != 0 } else if o.quiet { o.twin == 0 || uncloak(o.twin) } else { uncloak(o.pane.window) }
+        o.ahead = false
+        if up {
+            let now = std.perf.now_ns()
+            if !top { let _ = Win.place(o.pane.window, -1, 0, 0, 0, 0, 0x0053) }
+            o.passed = !top
+            return now
+        }
+    }
+    // It waited hidden, or the displays have changed under it: into place first, then into sight.
+    if o.ahead {
+        let _ = Proc.beside_uncloaked()
+        o.ahead = false
+    }
+    o.armed = false
+    o.passed = true
+    let _ = Win.place(o.pane.window, -1, b.x, b.y, b.w, b.h, 0x0050)
+    if !o.quiet { let _ = uncloak(o.pane.window) }
+    std.perf.now_ns()
+}
+
+/// Makes sure that every display can be read: the frozen picture within `patience` nanoseconds,
+/// or else by whatever way works.
+pub fn Overlay.settle(mut o: Overlay, mut f: Freezer, patience: u64) needs { Sys, ui.WindowHost } {
+    let until = o.since + patience
+    while !f.pixels(false) && std.perf.now_ns() < until { Win.sleep(1) }
+    o.check(mut f, true)
+}
+
+/// How long the graphics card may take to hand over the pixels. A game can keep it busy for a
+/// while, but any other way would show a later moment than the one that was frozen.
+priv const GIVE_UP: u64 = 3_000_000_000
+/// And while nobody has seen a frozen picture yet: then a slightly later one does as well.
+pub const HASTY: u64 = 250_000_000
+
+/// Looks at pixels that have just arrived, or are not coming: an empty picture (Windows can hand
+/// one over right after signing in) and a card that is too busy are both made good through GDI.
+/// A connection has to show only once that its pictures are real.
+priv fn Overlay.check(mut o: Overlay, mut f: Freezer, late: bool) needs { Sys, ui.WindowHost } {
+    for i in 0..f.screens.len() {
+        let coming = f.screens[i].copying is .OnItsWay
+        if coming && !late { continue }
+        // An HDR picture comes out far too bright through GDI; a late one is better.
+        if coming && f.screens[i].white > 0.0 {
+            let _ = f.pixels(true)
+            continue
+        }
+        if !coming {
+            if f.screens[i].proven || f.screens[i].plain { continue }
+            if !f.screens[i].blank() {
+                f.screens[i].proven = true
+                f.screens[i].black = false
+                continue
+            }
+            if f.screens[i].black { continue }
+        }
+        // Not with these windows in it.
+        if o.live {
+            let _ = Win.exclude(o.pane.window, 0x11)
+            let _ = Win.dwm_flush()
+        }
+        let got = f.screens[i].look_plain()
+        if o.live { let _ = Win.exclude(o.pane.window, 0) }
+        if !got {
+            if coming { let _ = f.pixels(true) }
+            continue
+        }
+        if !coming && f.screens[i].plain_blank() {
+            f.screens[i].black = true
+            continue
+        }
+        f.screens[i].forget(f.cards[f.screens[i].card])
+        f.screens[i].from_memory()
+        if !coming { f.screens[i].connect(f.cards[f.screens[i].card]) }
+        if o.live { let _ = o.show_flat(mut f, i) }
+    }
+}
+
+/// Once through everything a capture needs, without showing it: the first one is as quick as the
+/// rest then, and it is known whether the pictures are real.
+pub fn Overlay.warm(mut o: Overlay, mut f: Freezer) needs { Sys, ui.WindowHost } {
+    if f.grab() {
+        f.follow()
+        o.since = std.perf.now_ns()
+        o.settle(mut f, HASTY)
+    }
+    f.thaw()
+}
+
+/// Freezes the displays once for nobody, without a copy for reading. After Windows was given all
+/// memory back, this fetches what the next capture runs through, and nothing else.
+pub fn Overlay.rehearse(o: Overlay, mut f: Freezer) needs { Sys } {
+    if o.live || f.fake { return }
+    let _ = f.grab()
+    f.thaw()
+    f.renew()
+}
+
+/// A key was pressed after a long quiet: whatever a capture runs through is fetched again, without
+/// touching the displays. See `Freezer.limber`.
+pub fn Overlay.stir(o: Overlay, mut f: Freezer) needs { Sys } {
+    if o.live || f.fake { return }
+    f.limber()
+    let _ = cloaked(o.pane.window)
+    let _ = Proc.on_top(o.pane.window)
+    let _ = o.covers(f.bounds)
+}
+
+/// A capture is probably about to be asked for (the keys before its shortcut are held): once
+/// through for nobody, the copy for reading included. Whatever state the program was in, at
+/// rest, long quiet or holding a game's picture back, the capture that follows is one right after
+/// another: the quickest kind. It shows what is on the displays when it is asked for, as always:
+/// a newer picture if one has come by then, this one if nothing has changed.
+pub fn Overlay.expect(mut o: Overlay, mut f: Freezer) needs { Sys } {
+    if o.live || f.fake { return }
+    if f.grab() { f.follow() }
+    f.thaw()
+    // The window too, even over a game: the capture is as good as asked for.
+    o.arm()
+}
+
+/// Where the pointer is.
+priv fn Overlay.pointer(o: Overlay) -> Spot needs { Win } {
+    if o.trial || o.quiet { return o.stage.sel.cursor }
+    let p = Point {}
+    if Win.cursor(mut p) == 0 { o.stage.sel.cursor } else { spot(p.x, p.y) }
+}
+
+/// The pixel an event of the mouse happened on.
+priv fn Overlay.spot_of(o: Overlay, ev: ui.engine.HostEvent) -> Spot {
+    spot(o.stage.bounds.x + pixel_of(ev.a, 1.0 / o.stage.px), o.stage.bounds.y + pixel_of(ev.b, 1.0 / o.stage.px))
+}
+
+/// The pixel that `at` was made from: the library gives places in sixteenths of a point, rounded, and
+/// at 150% most pixels lie between two of those.
+priv fn pixel_of(at: i32, scale: f32) -> i32 { std.f32.floor((at.to_f32() + 0.5) * scale / 16.0 + 0.01).to_i32() }
+
+test "every pixel is found again at every scale" {
+    let wrong: u32 = 0
+    for z in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5] {
+        for p in 0i32..8000i32 { if pixel_of(std.f32.round(p.to_f32() / z * 16.0).to_i32(), z) != p { wrong += 1 } }
+    }
+    assert wrong == 0
+}
+
+/// How near an edge counts as on it.
+priv fn Overlay.reach(o: Overlay) -> i32 {
+    let z: f32 = match o.stage.screen_at(o.stage.sel.cursor) { .Some(i) => o.stage.scales[i] / o.stage.px, .None => 1.0 }
+    std.num.max<i32>(std.f32.round(8.0 * z).to_i32(), 2)
+}
+
+/// Sets the pointer's shape for where it is. Over the buttons it is Windows' own, anywhere else it
+/// is drawn, and Windows' own goes once it has been.
+priv fn Overlay.point(mut o: Overlay) needs { Win, Proc } {
+    let shape = if o.stage.over_bar || !o.live { 0 } else { o.stage.sel.shape(o.stage.sel.cursor, o.reach()) }
+    if (shape == 0) != (o.stage.shape == 0) { o.pane.dirty = true }
+    if shape == 0 { o.pointed = false }
+    if o.stage.rides {
+        if shape != o.stage.shape { o.pane.dirty = true }
+        o.stage.shape = shape
+        // Windows' own shape at once. The magnifier joins it with the next frame, and one that is
+        // there stays until then.
+        if shape == 0 || o.rider.cursor == 0 { o.plain_pointer(shape) }
+        return
+    }
+    o.stage.shape = shape
+    set_pointer(o.pane.window, if shape != 0 && o.pointed && !o.quiet { DRAWN } else { shape })
+}
+
+/// One of Windows' own pointers (0: whatever the library says) instead of one made here.
+priv fn Overlay.plain_pointer(mut o: Overlay, shape: u32) needs { Win, Proc } {
+    // The one that is up is let go of only once another one is.
+    if o.rider.cursor != 0 && shape == 0 { set_pointer(o.pane.window, ARROW) }
+    set_pointer(o.pane.window, shape)
+    o.rider.keep(0, 0, 0)
+}
+
+/// The magnifier can't be on Windows' pointer after all: both are drawn in the window from now on.
+priv fn Overlay.unride(mut o: Overlay) needs { Win, Proc } {
+    o.plain_pointer(o.stage.shape)
+    o.rides = false
+    o.stage.rides = false
+    o.pointed = false
+    o.pane.dirty = true
+}
+
+/// Has Windows' pointer carry the magnifier as it is now; where there is none, it is plain.
+priv fn Overlay.ride(mut o: Overlay, mut f: Freezer) needs { Sys, ui.WindowHost } {
+    if !o.stage.rides || !o.live { return }
+    let shape = o.stage.shape
+    let p = o.stage.sel.cursor
+    let on = o.stage.screen_at(p)
+    if shape == 0 || on is .None || o.stage.under is .None || !o.stage.shows_lens() {
+        if o.rider.cursor != 0 { o.plain_pointer(shape) }
+        return
+    }
+    let i = on ?? 0
+    let c = o.stage.under ?? BLACK
+    let z = o.stage.scales[i] / o.stage.px
+    let .Some(si) = o.rider.shape_of(shape, std.f32.round(32.0 * z).to_u32()) else {
+        o.unride()
+        return
+    }
+    // What the screen shows where the shape turns it over.
+    let sw = o.rider.shapes[si].w.to_i32()
+    let sh = o.rider.shapes[si].h.to_i32()
+    let from = area(p.x - o.rider.shapes[si].hx.to_i32(), p.y - o.rider.shapes[si].hy.to_i32(), sw, sh)
+    let n = (sw * sh * 4).to_u64()
+    if o.rider.under.len() != n { o.rider.under = std.Vec.zeroed_u8(n) }
+    let b = o.stage.bounds
+    let d = o.stage.screens[i]
+    let m = lens_size(o.lens.side.to_f32(), z)
+    let turned = m.turned(box((p.x - b.x).to_f32(), (p.y - b.y).to_f32(), 1.0, 1.0), box((d.x - b.x).to_f32(), (d.y - b.y).to_f32(), d.w.to_f32(), d.h.to_f32()), z)
+    let same = match o.stage.copied { .Some(x) => x == c, .None => false }
+    let mark = stirred(stirred(stirred(0xCBF29CE484222325, p.x.to_u32().to_u64() | (p.y.to_u32().to_u64() << 32)), shape.to_u64() | (o.lens.side.to_u64() << 32)), (if turned.0 { 1u64 } else { 0u64 }) | (if turned.1 { 2u64 } else { 0u64 }) | (if same { 4u64 } else { 0u64 }) | (if o.stage.k.p.light { 8u64 } else { 0u64 }))
+    let pic = f.cut(from)
+    for at in 0..(sw * sh).to_u64() {
+        let j = at * 4
+        if !(o.rider.shapes[si].px[j + 3] == 0 && o.rider.shapes[si].px[j] != 0) { continue }
+        let q = spot(from.x + (at % sw.to_u64()).to_i32(), from.y + (at / sw.to_u64()).to_i32())
+        let v = o.stage.shown(q, rgb(pic.px[j + 2], pic.px[j + 1], pic.px[j]))
+        o.rider.under[j] = v.b
+        o.rider.under[j + 1] = v.g
+        o.rider.under[j + 2] = v.r
+        mark = stirred(mark, v.r.to_u64() | (v.g.to_u64() << 8) | (v.b.to_u64() << 16))
+    }
+    for v in o.cells { mark = stirred(mark, v.r.to_u64() | (v.g.to_u64() << 8) | (v.b.to_u64() << 16)) }
+    // Nothing of it has changed.
+    if mark == o.rider.mark && o.rider.cursor != 0 && o.rider.shape == shape { return }
+    let view = LensView { pic: lens_image(), inner: o.lens.side.to_f32(), c, same, at: spot(p.x - b.x, p.y - b.y) }
+    let made = o.rider.make(o.stage.k, z, o.lens, view, turned, si)
+    if made == 0 {
+        o.unride()
+        return
+    }
+    set_pointer_made(o.pane.window, made)
+    o.rider.keep(made, shape, mark)
+}
+
+priv fn Overlay.on_bar(o: Overlay, p: Spot) -> bool {
+    if o.stage.bar <= 0.0 || o.stage.sel.dragging() { return false }
+    let at = o.stage.place(area(p.x, p.y, 1, 1))
+    match o.pane.scene.rect_of(bar_id()) { .Some(r) => inside(r, at.x, at.y), .None => false }
+}
+
+/// What the user did since the last call. Afterwards `stage.sel.finish` may ask for the end.
+/// True when there was anything.
+pub fn Overlay.hear(mut o: Overlay, wait: u64) -> bool needs { Sys, ui.WindowHost } {
+    let evs = no_events()
+    let n = o.pane.sh.poll_window(wait, mut evs, mut o.pane.scene, ui.OutlineText {})
+    for i in 0..n {
+        o.pane.saw(evs[i])
+        if !o.live {
+            if evs[i].kind == ui.engine.EV_RESIZE { let _ = o.pane.route(mut o.stage, evs[i], draw_stage, on_stage) }
+            continue
+        }
+        o.act(evs[i])
+    }
+    if o.moved && o.live {
+        o.moved = false
+        o.follows = true
+        o.track()
+    }
+    n > 0
+}
+
+/// Waits for the display to want the next frame, and a little longer: the later the pointer is read,
+/// the closer the tools stay to it. Where the card can't keep up, it gets more time.
+priv fn Overlay.await_display(mut o: Overlay, f: Freezer) needs { Win } {
+    let refresh: u64 = 0
+    for s in f.screens { if s.refresh > 0 && (refresh == 0 || s.refresh < refresh) { refresh = s.refresh } }
+    let late = if o.follows { late_for(refresh, o.head) } else { 0 }
+    let took = Win.frame_ready(o.pane.window, 100, late)
+    if took == 0 { return }
+    o.pane.ticked = true
+    if late == 0 { return }
+    // Longer than one refresh: the last frame came too late for its own. One now and then happens
+    // anyway; it counts when it is more than one in twenty.
+    if took.to_u64() * 1000 <= refresh + late.to_u64() * 1000 {
+        if o.slips > 0 { o.slips -= 1 }
+        return
+    }
+    o.slips += 20
+    if o.slips < 100 { return }
+    o.slips = 0
+    o.head += refresh / 10
+}
+
+/// Takes over where the pointer is now.
+priv fn Overlay.track(mut o: Overlay) needs { Sys } {
+    let p = o.pointer()
+    o.stage.sel.motion(p)
+    if o.stage.sel.dragging() { o.stage.sync_text() }
+    o.stage.over_bar = o.on_bar(p)
+    o.aim()
+    o.point()
+}
+
+priv fn Overlay.act(mut o: Overlay, ev: ui.engine.HostEvent) needs { Sys, ui.WindowHost } {
+    let kind = ev.kind
+    if kind == ui.engine.EV_TICK {
+        let _ = o.pane.route(mut o.stage, ev, draw_stage, on_stage)
+        return
+    }
+    if kind == ui.engine.EV_QUIT {
+        o.stage.sel.finish = .Some(.Cancel)
+        return
+    }
+    if kind == ui.engine.EV_MOVE {
+        // -1, -1: the pointer has left the window.
+        if ev.a >= 0 && ev.b >= 0 {
+            o.moved = true
+            if o.trial { o.stage.sel.cursor = o.spot_of(ev) }
+        }
+        if o.stage.bar > 0.0 { let _ = o.pane.route(mut o.stage, ev, draw_stage, on_stage) }
+        return
+    }
+    let typing = o.pane.scene.focused()
+    if kind == ui.engine.EV_DOWN || kind == ui.engine.EV_UP {
+        let p = o.spot_of(ev)
+        let over = o.on_bar(p)
+        let button = ui.engine.button_from_mods(ev.mods)
+        let _ = o.pane.route(mut o.stage, ev, draw_stage, on_stage)
+        // A click elsewhere ends typing, and what was typed counts.
+        if o.pane.scene.focused() != typing { o.stage.apply_text() }
+        o.moved = false
+        if kind == ui.engine.EV_UP {
+            if button is .Left && o.stage.sel.dragging() {
+                o.stage.sel.motion(p)
+                o.stage.sel.release()
+            }
+        } else if !over {
+            o.stage.sel.cursor = p
+            if button is .Left {
+                if !o.quiet { take_keyboard(o.pane.window, o.trial) }
+                o.stage.sel.press(p, o.reach(), ev.t_ns)
+            }
+            if button is .Right { o.stage.sel.back() }
+        }
+        o.stage.sync_text()
+        o.stage.over_bar = o.on_bar(p)
+        o.aim()
+        o.point()
+        return
+    }
+    if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_KEY_UP {
+        if !typing.is_none() {
+            let _ = o.pane.route(mut o.stage, ev, draw_stage, on_stage)
+            if o.pane.scene.focused() != typing { o.stage.apply_text() }
+            return
+        }
+        if kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_TAB {
+            let _ = o.pane.route(mut o.stage, ev, draw_stage, on_stage)
+            return
+        }
+        if kind != ui.engine.EV_KEY_UP { o.key(ev) }
+        return
+    }
+    let _ = o.pane.route(mut o.stage, ev, draw_stage, on_stage)
+}
+
+/// A key, while no size field has the keyboard.
+priv fn Overlay.key(mut o: Overlay, ev: ui.engine.HostEvent) needs { Sys } {
+    let ctrl = ev.mods & 1 != 0
+    let shift = ev.mods & 2 != 0
+    let alt = ev.mods & 4 != 0
+    let step: i32 = if shift { 10 } else { 1 }
+    let move_by = spot(0, 0)
+    let code = if ev.a >= 97 && ev.a <= 122 { ev.a - 32 } else { ev.a }
+    match code {
+        27 => {
+            if o.stage.sel.dragging() { o.stage.sel.cancel_drag() } else { o.stage.sel.finish = .Some(.Cancel) }
+        }
+        13 => { if o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(if o.stage.sel.instant { o.stage.sel.then } else { .Copy }) } }
+        63232 => move_by = spot(0, -step)
+        63233 => move_by = spot(0, step)
+        63234 => move_by = spot(-step, 0)
+        63235 => move_by = spot(step, 0)
+        // A: this display, or with Shift all of them.
+        65 => {
+            if ctrl && shift {
+                o.stage.sel.select(o.stage.bounds)
+            } else if ctrl {
+                o.stage.sel.select(o.stage.screens[o.stage.screen_at(o.stage.sel.cursor) ?? 0])
+                if o.stage.sel.then == .Record { o.stage.sel.finish = .Some(.Record) }
+            }
+        }
+        67 => {
+            if ctrl {
+                if o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(.Copy) }
+            } else if o.stage.under is .Some(c) {
+                o.colour = .Some(c)
+                o.stage.copied = .Some(c)
+                o.stage.copied_at = std.perf.now_ns()
+            }
+        }
+        69 => { if !ctrl && o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(.Edit) } }
+        76 => { if !ctrl { if o.last is .Some(a) { o.stage.sel.select(a) } } }
+        80 => { if !ctrl && o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(.Pin) } }
+        84 => { if !ctrl && o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(.Text) } }
+        82 => { if !ctrl && o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(.Record) } }
+        83 => { if !ctrl && o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(.Scroll) } }
+        81 => { if !ctrl && o.stage.sel.sel is .Some(_) { o.stage.sel.finish = .Some(.Code) } }
+        _ => {}
+    }
+    if move_by != spot(0, 0) && !o.stage.sel.dragging() { o.stage.sel.nudge(move_by.x, move_by.y, ctrl || alt) }
+    o.stage.sync_text()
+    o.aim()
+    o.point()
+}
+
+/// Draws a frame if one is due. Gives the time at which it wants to be called again though
+/// nothing happens, 0 for never.
+pub fn Overlay.show(mut o: Overlay, mut f: Freezer) -> u64 needs { Sys, ui.WindowHost } {
+    if !o.live { return 0 }
+    let now = std.perf.now_ns()
+    // A game that hands its display mode back has Windows move everything around.
+    let r = Rect {}
+    let b = o.stage.bounds
+    if Win.window_rect(o.pane.window, mut r) != 0 && r.area() != b {
+        let _ = Win.place(o.pane.window, -1, b.x, b.y, b.w, b.h, 0x0010)
+        o.pane.dirty = true
+    }
+    if o.waiting {
+        let here = f.pixels(false)
+        if here || now > o.since + GIVE_UP {
+            o.waiting = false
+            o.check(mut f, !here)
+            o.pane.dirty = true
+        }
+    }
+    let was = (o.stage.bar, o.stage.hint)
+    let next = o.stage.step(now)
+    // The last step of a fade has to be drawn too, though nothing moves after it.
+    if (o.stage.bar, o.stage.hint) != was { o.pane.dirty = true }
+    let tip = o.pane.tip(now)
+    let moving = next == now
+    if o.pane.dirty || moving && !(o.pane.ticking && !o.pane.ticked) {
+        // First the display, then the pointer: the other way round its place would be a whole
+        // refresh old before anything is drawn.
+        o.await_display(f)
+        if o.follows {
+            o.follows = false
+            o.track()
+        }
+        o.magnify(mut f)
+        if o.pane.draw(o.stage, moving, draw_stage) && o.stage.shape != 0 && !o.pointed && !o.stage.rides {
+            o.pointed = true
+            o.point()
+        }
+        // The frame first: the display waits for that one, not for the pointer's picture.
+        o.ride(mut f)
+    } else {
+        let _ = o.pane.draw(o.stage, moving, draw_stage)
+    }
+    // Mostly the pixels are here within some milliseconds; after that there is no hurry.
+    let due = if o.waiting { now + (if now < o.since + 60_000_000 { 1_000_000u64 } else { 5_000_000u64 }) } else if moving { 0 } else { next }
+    if tip != 0 && (due == 0 || tip < due) { tip } else { due }
+}
+
+/// Brings the magnifier's picture up to date.
+priv fn Overlay.magnify(mut o: Overlay, mut f: Freezer) needs { Sys, ui.WindowHost } {
+    o.stage.under = .None
+    let p = o.stage.sel.cursor
+    let .Some(i) = o.stage.screen_at(p) else { return }
+    if !f.around(p, mut o.cells) { return }
+    o.stage.under = .Some(o.cells[112])
+    if !o.stage.shows_lens() { return }
+    let cell = std.f32.round(9.0 * f.screens[i].scale).to_i32()
+    o.lens.shape(cell, o.stage.k.square)
+    o.lens.paint(o.cells, o.stage.k.p.selection)
+    o.stage.lens_side = o.lens.side.to_f32() * o.stage.px
+    // It goes to the pointer's own picture instead.
+    if o.stage.rides { return }
+    let side = o.lens.side.to_u64()
+    if ui.ExternalSlot.new(1) is .Some(slot) { let _ = o.pane.sh.upload_external(slot, o.lens.px, side, side, .Rgba8) }
+}
+
+/// Another look: colours or corners were changed.
+pub fn Overlay.dress(mut o: Overlay, k: Look) needs { Sys, ui.WindowHost } {
+    o.stage.k = k
+    o.stage.k.tips = o.pane.tips
+    o.rider.mark = 0
+    // The boxes for numbers take what is not said about them from the window's own theme.
+    let _ = o.pane.sh.set_theme(if k.p.light { .Light } else { .Dark })
+    if !o.live { o.clean() }
+}
+
+/// Brings a window to the front with the keyboard. Windows allows that only to the program the
+/// user last dealt with, so two ways around follow if the plain one is refused.
+priv fn take_keyboard(window: u64, trial: bool) needs { Sys } {
+    if Win.foreground() == window { return }
+    let _ = Win.set_foreground(window)
+    // A test copy never makes up a key.
+    if trial || Win.foreground() == window { return }
+    // An unassigned key counts as the user's last input.
+    Win.tap(0xE8, 0, 0, 0)
+    Win.tap(0xE8, 0, 2, 0)
+    let _ = Win.set_foreground(window)
+    let front = Win.foreground()
+    if front == window { return }
+    let pid: u32 = 0
+    let other = Win.window_pid(front, mut pid)
+    let mine = Win.thread()
+    if other != 0 && other != mine && Win.share_input(mine, other, 1) != 0 {
+        let _ = Win.set_foreground(window)
+        let _ = Win.share_input(mine, other, 0)
+    }
+}

@@ -1,0 +1,967 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// A picture being worked on: its marks, the part to keep, what can be undone, and what the mouse
+/// is doing to it. Knows nothing of windows; every place is in the picture's own pixels.
+namespace bloodwidow
+
+@derive(Copy, Eq)
+pub enum Hold {
+    No
+    /// A new mark is being drawn from here.
+    Draw { anchor: Dot }
+    Move { i: u64, last: Dot, moved: bool }
+    /// A handle of the selected mark.
+    Pull { i: u64, n: u64 }
+    Crop { anchor: Dot }
+    /// Marking part of the text that is being typed.
+    Text
+}
+
+/// The picture's marks at one time. Every version has a number.
+pub struct Version { marks: Vec<Mark> = [], crop: Option<Area> = .None, back: Backdrop = Backdrop {}, base: u64 = 0, w: f32 = 0.0, h: f32 = 0.0, state: u64 = 0 }
+
+/// A text while it is typed.
+pub struct Typing {
+    /// The mark it replaces; none for a new one.
+    of: Option<u64> = .None
+    mark: Mark
+    /// The caret, and the other end of what is selected, in bytes.
+    at: u64 = 0
+    from: u64 = 0
+}
+
+pub struct Board {
+    /// The picture's size.
+    w: f32
+    h: f32
+    marks: Vec<Mark> = []
+    crop: Option<Area> = .None
+    back: Backdrop = Backdrop {}
+    /// Which of the editor's pictures it is about: turning makes a new one.
+    base: u64 = 0
+    undone: Vec<Version> = []
+    done: Vec<Version> = []
+    tool: Tool = .Arrow
+    /// The one before, to go back to after a colour was picked.
+    before: Tool = .Arrow
+    picked: Option<u64> = .None
+    drawing: Option<Mark> = .None
+    typing: Option<Typing> = .None
+    hold: Hold = .No
+    // What the next mark gets.
+    ink: Rgb = RED
+    stroke: f32 = 4.0
+    text_size: f32 = 28.0
+    filled: bool = false
+    /// An arrow has two ends; text stands on colour.
+    both: bool = false
+    plate: bool = false
+    alpha: u8 = 255
+    /// How dark a spotlight makes the rest, and how much a detail is enlarged.
+    dark: u8 = 150
+    zoom: f32 = 2.0
+    /// Where a colour is to be picked, and what part is to be read.
+    pick: Option<Dot> = .None
+    read: Option<Area> = .None
+    /// The version on screen, the newest one, and the one last copied or saved.
+    state: u64 = 0
+    newest: u64 = 0
+    kept: u64 = 0
+    /// The window wants to close and there is work to lose.
+    asking: bool = false
+    /// An option is being changed: until the mouse lets go that is one step to undo.
+    restyling: bool = false
+    /// The options changed and are to be remembered.
+    changed: bool = false
+    /// The part that looks different now, and whether everything does.
+    spoiled: Option<Span> = .None
+    all: bool = false
+}
+
+/// What the smallest and largest marks and letters are.
+priv const STROKE_MAX: f32 = 24.0
+priv const TEXT_MIN: f32 = 8.0
+priv const TEXT_MAX: f32 = 160.0
+priv const ZOOM_MIN: f32 = 1.5
+priv const ZOOM_MAX: f32 = 8.0
+/// A new point of a freehand line has to be this far from the last.
+priv const PEN_STEP: f32 = 1.5
+
+/// Work that was neither copied nor saved?
+pub fn Board.dirty(b: Board) -> bool { b.state != b.kept && (b.marks.len() > 0 || b.crop is .Some(_) || b.back.kind > 0 || b.base > 0) }
+
+/// The window is about to close. True when it has to stay: there is work to lose, and it now asks
+/// what to do with it.
+pub fn Board.ask_close(mut b: Board) -> bool {
+    b.finish_text()
+    b.asking = b.dirty()
+    b.asking
+}
+
+/// This version of the picture is in a file or on the clipboard now.
+pub fn Board.saved(mut b: Board, state: u64) {
+    b.kept = state
+    b.asking = b.asking && b.dirty()
+}
+
+pub fn Board.spoil(mut b: Board, s: Span) { b.spoiled = .Some(match b.spoiled { .Some(o) => o.around(s), .None => s }) }
+
+pub fn Board.touch(mut b: Board) {
+    b.newest += 1
+    b.state = b.newest
+}
+
+priv fn Board.version(b: Board) -> Version { Version { marks: b.marks.clone(), crop: b.crop, back: b.back, base: b.base, w: b.w, h: b.h, state: b.state } }
+
+/// What is there now can be come back to.
+pub fn Board.push(mut b: Board) {
+    if b.done.len() >= 300 {
+        let fewer: Vec<Version> = []
+        let first = true
+        for v in move std.mem.replace(mut b.done, []) {
+            if !first { fewer.push(move v) }
+            first = false
+        }
+        b.done = fewer
+    }
+    let v = b.version()
+    b.done.push(move v)
+    b.undone = []
+}
+
+priv fn Board.restore(mut b: Board, move v: Version) {
+    b.marks = std.mem.replace(mut v.marks, [])
+    b.crop = v.crop
+    b.back = v.back
+    b.base = v.base
+    b.w = v.w
+    b.h = v.h
+    b.state = v.state
+    b.picked = .None
+    b.hold = .No
+    b.drawing = .None
+    b.all = true
+}
+
+pub fn Board.undo(mut b: Board) {
+    b.finish_text()
+    let v = try { b.done.pop()? } catch { _ => return }
+    let now = b.version()
+    b.undone.push(move now)
+    b.restore(move v)
+}
+
+pub fn Board.redo(mut b: Board) {
+    b.finish_text()
+    let v = try { b.undone.pop()? } catch { _ => return }
+    let now = b.version()
+    b.done.push(move now)
+    b.restore(move v)
+}
+
+pub fn Board.take(mut b: Board, t: Tool) {
+    b.finish_text()
+    if b.tool != t { b.before = b.tool }
+    b.tool = t
+    if t != .Select { b.picked = .None }
+}
+
+/// Takes mark `i` away.
+priv fn Board.remove(mut b: Board, i: u64) {
+    let left: Vec<Mark> = []
+    let n: u64 = 0
+    for m in move std.mem.replace(mut b.marks, []) {
+        if n == i { b.spoil(m.bounds()) } else { left.push(move m) }
+        n += 1
+    }
+    b.marks = left
+    b.picked = .None
+}
+
+/// Takes the selected mark away.
+pub fn Board.delete(mut b: Board) {
+    let .Some(i) = b.picked else { return }
+    b.push()
+    b.remove(i)
+    b.touch()
+}
+
+/// The same mark once more, a little to the side; that one is selected then.
+pub fn Board.double(mut b: Board) {
+    let .Some(i) = b.picked else { return }
+    b.push()
+    let m = b.marks[i].clone()
+    let by = std.f32.max(std.f32.min(b.w, b.h) * 0.02, 8.0)
+    m.shift(by, by)
+    b.spoil(m.bounds())
+    b.picked = .Some(b.put(move m))
+    b.touch()
+}
+
+/// Puts a mark on top of its kind, so that the list is in the order things are painted. Gives
+/// its place.
+priv fn Board.put(mut b: Board, move m: Mark) -> u64 {
+    let rank = m.tool.rank()
+    b.marks.push(move m)
+    let i = b.marks.len() - 1
+    while i > 0 && b.marks[i - 1].tool.rank() > rank {
+        let one = b.marks[i].clone()
+        b.marks[i] = b.marks[i - 1].clone()
+        b.marks[i - 1] = one
+        i -= 1
+    }
+    i
+}
+
+/// Whether the selected mark can go in front of the next one (1) or behind the one before (-1).
+pub fn Board.can_order(b: Board, way: i32) -> bool {
+    let .Some(i) = b.picked else { return false }
+    if (way > 0 && i + 1 >= b.marks.len()) || (way < 0 && i == 0) { return false }
+    b.marks[if way > 0 { i + 1 } else { i - 1 }].tool.rank() == b.marks[i].tool.rank()
+}
+
+/// Moves the selected mark in front of the next one (1) or behind the one before (-1).
+pub fn Board.order(mut b: Board, way: i32) {
+    let .Some(i) = b.picked else { return }
+    if !b.can_order(way) { return }
+    b.push()
+    let j = if way > 0 { i + 1 } else { i - 1 }
+    let one = b.marks[i].clone()
+    b.marks[i] = b.marks[j].clone()
+    b.marks[j] = one
+    b.spoil(b.marks[i].bounds())
+    b.spoil(b.marks[j].bounds())
+    b.picked = .Some(j)
+    b.touch()
+}
+
+/// Whether a new mark of this tool gets the second of its two styles.
+pub fn Board.style_of(b: Board, t: Tool) -> bool { match t { .Arrow => b.both, .Text => b.plate, .Rect | .Ellipse => b.filled, _ => false } }
+
+/// Hides mark `i`, or shows it again.
+pub fn Board.hide(mut b: Board, i: u64) {
+    b.finish_text()
+    if i >= b.marks.len() { return }
+    b.push()
+    b.marks[i].hidden = !b.marks[i].hidden
+    b.spoil(b.marks[i].bounds())
+    b.touch()
+}
+
+/// Moves the selected mark with the keyboard.
+pub fn Board.nudge(mut b: Board, dx: f32, dy: f32) -> bool {
+    let .Some(i) = b.picked else { return false }
+    b.push()
+    b.spoil(b.marks[i].bounds())
+    b.marks[i].shift(dx, dy)
+    b.spoil(b.marks[i].bounds())
+    b.touch()
+    true
+}
+
+/// Selects mark `i`.
+pub fn Board.choose(mut b: Board, i: u64) {
+    b.finish_text()
+    if i >= b.marks.len() { return }
+    b.tool = .Select
+    b.picked = .Some(i)
+}
+
+/// Adds a mark that was not drawn by hand, and selects it.
+pub fn Board.add(mut b: Board, move m: Mark) {
+    b.finish_text()
+    b.push()
+    b.spoil(m.bounds())
+    b.marks.push(move m)
+    b.touch()
+    b.choose(b.marks.len() - 1)
+}
+
+/// Erases these parts, as one step to undo.
+pub fn Board.erase_all(mut b: Board, leaks: [Leak]) {
+    if leaks.len() == 0 { return }
+    b.finish_text()
+    b.push()
+    for s in leaks {
+        let m = Mark { tool: .Erase, a: dot(s.at.x.to_f32(), s.at.y.to_f32()), b: dot(s.at.r().to_f32(), s.at.b().to_f32()) }
+        b.spoil(m.bounds())
+        let _ = b.put(move m)
+    }
+    b.picked = .None
+    b.touch()
+}
+
+/// The picture was turned or mirrored: number `base` is it now, with all marks in it.
+pub fn Board.rebase(mut b: Board, base: u64, w: f32, h: f32) {
+    b.push()
+    b.marks = []
+    b.crop = .None
+    b.picked = .None
+    b.base = base
+    b.w = w
+    b.h = h
+    b.all = true
+    b.touch()
+}
+
+/// Another backdrop. A drag of a slider is one step to undo.
+pub fn Board.set_back(mut b: Board, to: Backdrop) {
+    if to == b.back { return }
+    b.finish_text()
+    if !b.restyling {
+        b.push()
+        b.restyling = true
+    }
+    b.back = to
+    b.all = true
+    b.touch()
+}
+
+/// The part of the picture to keep, and whether it stands on its backdrop now (while the crop is
+/// drawn all of the picture shows).
+pub fn Board.kept_part(b: Board) -> Span {
+    match b.crop { .Some(r) => Span { x0: r.x.to_f32(), y0: r.y.to_f32(), x1: r.r().to_f32(), y1: r.b().to_f32() }, .None => Span { x1: b.w, y1: b.h } }
+}
+
+pub fn Board.framed(b: Board) -> bool { b.back.kind > 0 && b.tool != .Crop }
+
+/// Everything that shows: the picture, or its part with the backdrop around it.
+pub fn Board.shown(b: Board) -> Span {
+    if !b.framed() { return Span { x1: b.w, y1: b.h } }
+    let s = b.kept_part()
+    s.grown(b.back.pad(s.w(), s.h()))
+}
+
+/// Ends typing; a text with nothing in it goes away.
+pub fn Board.finish_text(mut b: Board) {
+    let .Some(t) = std.mem.replace(mut b.typing, .None) else { return }
+    b.spoil(t.mark.text_box().grown(t.mark.size))
+    b.hold = .No
+    let empty = std.text.trim(t.mark.text).len() == 0
+    if t.of is .Some(i) {
+        let same = b.marks[i].text == t.mark.text && b.marks[i].ink == t.mark.ink && b.marks[i].size == t.mark.size
+        if same { return }
+        b.push()
+        if empty { b.remove(i) } else { b.marks[i] = t.mark.clone() }
+        b.touch()
+    } else if !empty {
+        b.push()
+        b.marks.push(t.mark.clone())
+        b.touch()
+    }
+}
+
+/// Starts typing over mark `i`, a text.
+pub fn Board.edit_text(mut b: Board, i: u64) {
+    let m = b.marks[i].clone()
+    let n = m.text.len()
+    b.spoil(m.text_box().grown(m.size))
+    b.typing = .Some(Typing { of: .Some(i), mark: m, at: n, from: 0 })
+    b.picked = .None
+}
+
+/// The topmost mark at `p`.
+pub fn Board.find(b: Board, p: Dot, near: f32) -> Option<u64> {
+    let i = b.marks.len()
+    while i > 0 {
+        i -= 1
+        if !b.marks[i].hidden && b.marks[i].hit(p, near) { return .Some(i) }
+    }
+    .None
+}
+
+/// The handle of the selected mark at `p`.
+pub fn Board.handle(b: Board, p: Dot, near: f32) -> Option<u64> {
+    let .Some(i) = b.picked else { return .None }
+    let all = b.marks[i].handles()
+    for n in 0..all.len() { if all[n].far(p) <= near * 1.5 { return .Some(n) } }
+    .None
+}
+
+/// A new mark of the tool in hand.
+priv fn Board.fresh(b: Board, p: Dot) -> Mark {
+    let m = Mark { tool: b.tool, ink: b.ink, width: b.stroke, a: p, b: p, filled: b.style_of(b.tool), size: b.text_size, alpha: b.alpha }
+    if b.tool == .Spot { m.alpha = b.dark }
+    if b.tool == .Loupe { m.size = b.zoom }
+    if !m.tool.has_alpha() { m.alpha = 255 }
+    if b.tool == .Pen || b.tool == .Highlighter { m.way.push(p) }
+    m
+}
+
+/// The mouse went down at `p`; `near` is how far off still counts.
+pub fn Board.press(mut b: Board, p: Dot, near: f32) {
+    if b.typing is .Some(_) {
+        b.finish_text()
+        return
+    }
+    match b.tool {
+        .Select => {
+            if b.handle(p, near) is .Some(n) {
+                b.push()
+                b.hold = .Pull { i: b.picked ?? 0, n }
+                return
+            }
+            b.picked = b.find(p, near)
+            if b.picked is .Some(i) { b.hold = .Move { i, last: p, moved: false } }
+        }
+        .Text => {
+            // On a text that is there it goes on with that one.
+            if b.find(p, near) is .Some(i) {
+                if b.marks[i].tool == .Text {
+                    b.edit_text(i)
+                    return
+                }
+            }
+            b.typing = .Some(Typing { mark: b.fresh(p) })
+        }
+        .Step => {
+            b.push()
+            let m = b.fresh(p)
+            for o in b.marks { m.n = std.num.max<u32>(m.n, o.n) }
+            m.n += 1
+            b.spoil(m.bounds())
+            b.marks.push(move m)
+            b.touch()
+            // It can be moved about until the mouse lets go.
+            b.hold = .Move { i: b.marks.len() - 1, last: p, moved: true }
+        }
+        .Crop => {
+            b.push()
+            b.hold = .Crop { anchor: p }
+        }
+        .Picker => b.pick = .Some(p)
+        _ => {
+            b.drawing = .Some(b.fresh(p))
+            b.hold = .Draw { anchor: p }
+        }
+    }
+}
+
+/// The mouse is at `p` with its button down; `shift` keeps angles and shapes even.
+pub fn Board.motion(mut b: Board, p: Dot, shift: bool) {
+    match b.hold {
+        .Draw { anchor } => {
+            let .Some(m) = std.mem.replace(mut b.drawing, .None) else { return }
+            if m.tool == .Pen || m.tool == .Highlighter {
+                let last = m.way[m.way.len() - 1]
+                if last.far(p) >= PEN_STEP {
+                    let earlier = m.way[m.way.len() - std.num.min<u64>(m.way.len(), 2)]
+                    m.way.push(p)
+                    // Its end moves on: what the end looked like before changes too.
+                    b.spoil(Mark { tool: m.tool, width: m.width, way: [earlier, last, p] }.bounds())
+                }
+            } else {
+                b.spoil(m.bounds())
+                m.b = if !shift { p } else if m.is_line() { even_angle(anchor, p) } else { even_box(anchor, p) }
+                b.spoil(m.bounds())
+            }
+            b.drawing = .Some(m)
+        }
+        .Move { i, last, moved } => {
+            if p == last { return }
+            if !moved { b.push() }
+            b.spoil(b.marks[i].bounds())
+            b.marks[i].shift(p.x - last.x, p.y - last.y)
+            b.spoil(b.marks[i].bounds())
+            b.hold = .Move { i, last: p, moved: true }
+        }
+        .Pull { i, n } => {
+            b.spoil(b.marks[i].bounds())
+            let even = b.marks[i].is_even()
+            let fixed_end = if b.marks[i].is_line() { b.marks[i].handles()[1 - n] } else { b.marks[i].handles()[(n + 2) % 4] }
+            let to = if !shift || even { p } else if b.marks[i].is_line() { even_angle(fixed_end, p) } else { even_box(fixed_end, p) }
+            b.marks[i].pull(n, to)
+            // A box is turned over when it is pulled past its other side: the handle in hand is
+            // always the corner at `b`.
+            if !b.marks[i].is_line() && !even { b.hold = .Pull { i, n: b.marks[i].corner() } }
+            b.spoil(b.marks[i].bounds())
+        }
+        .Crop { anchor } => {
+            let s = span(b.within(anchor), b.within(p))
+            b.crop = .Some(area(s.x0.to_i32(), s.y0.to_i32(), s.w().to_i32(), s.h().to_i32()))
+        }
+        _ => {}
+    }
+}
+
+/// The nearest whole pixel of the picture.
+priv fn Board.within(b: Board, p: Dot) -> Dot {
+    dot(std.f32.round(std.f32.clamp(p.x, 0.0, b.w)), std.f32.round(std.f32.clamp(p.y, 0.0, b.h)))
+}
+
+/// The mouse let go.
+pub fn Board.release(mut b: Board) {
+    let was = b.hold
+    b.hold = .No
+    match was {
+        .Draw { .. } => {
+            let .Some(m) = std.mem.replace(mut b.drawing, .None) else { return }
+            b.spoil(m.bounds())
+            if m.is_tiny() { return }
+            if m.tool == .Read {
+                b.read = span(m.a, m.b).pixels().overlap(area(0, 0, b.w.to_i32(), b.h.to_i32()))
+                return
+            }
+            if m.tool == .Loupe {
+                // What was drawn is what it shows; that goes beside it, larger.
+                let s = span(m.a, m.b)
+                m.way = [dot(s.x0, s.y0), dot(s.x1, s.y1)]
+                let to = beside(s, m.size, b.w, b.h)
+                m.a = dot(to.x0, to.y0)
+                m.b = dot(to.x1, to.y1)
+                b.spoil(m.bounds())
+            }
+            b.push()
+            let _ = b.put(move m)
+            b.touch()
+        }
+        .Move { i: _, last: _, moved } => { if moved { b.touch() } }
+        .Pull { .. } => b.touch()
+        .Crop { .. } => {
+            if b.crop is .Some(c) { if c.w < 4 || c.h < 4 { b.crop = .None } }
+            // Nothing before and nothing after: nothing to undo.
+            let before = b.done[b.done.len() - 1].crop
+            if before == b.crop { let _ = try { b.done.pop()?; true } catch { _ => false } } else { b.touch() }
+        }
+        _ => {}
+    }
+}
+
+/// Lets go without keeping what was being done.
+pub fn Board.cancel(mut b: Board) {
+    if b.hold is .Draw { .. } {
+        if b.drawing is .Some(m) { b.spoil(m.bounds()) }
+        b.drawing = .None
+        b.hold = .No
+    } else {
+        b.release()
+    }
+}
+
+pub fn Board.uncrop(mut b: Board) {
+    if b.crop is .None { return }
+    b.push()
+    b.crop = .None
+    b.touch()
+}
+
+// ---------------------------------------------------------------------------
+// Options: they work on the selected mark, or on the tool in hand for the next one
+// ---------------------------------------------------------------------------
+
+pub fn Board.subject(b: Board) -> Tool { if b.typing is .Some(_) { return .Text }; match b.picked { .Some(i) => b.marks[i].tool, .None => b.tool } }
+
+pub fn Board.ink_now(b: Board) -> Rgb {
+    if b.typing is .Some(t) { return t.mark.ink }
+    match b.picked { .Some(i) => if b.marks[i].tool.has_ink() { b.marks[i].ink } else { b.ink }, .None => b.ink }
+}
+
+pub fn Board.size_now(b: Board) -> f32 {
+    if b.typing is .Some(t) { return t.mark.size }
+    match b.picked {
+        .Some(i) => if b.marks[i].tool == .Text || b.marks[i].tool == .Loupe { b.marks[i].size } else { b.marks[i].width }
+        .None => if b.tool == .Text { b.text_size } else if b.tool == .Loupe { b.zoom } else { b.stroke }
+    }
+}
+
+pub fn Board.filled_now(b: Board) -> bool {
+    if b.typing is .Some(t) { return t.mark.filled }
+    match b.picked { .Some(i) => b.marks[i].filled, .None => b.style_of(b.tool) }
+}
+
+pub fn Board.alpha_now(b: Board) -> u8 {
+    if b.typing is .Some(t) { return t.mark.alpha }
+    match b.picked { .Some(i) => b.marks[i].alpha, .None => if b.tool == .Spot { b.dark } else { b.alpha } }
+}
+
+/// The options change: that is remembered, and one drag of the slider is one step to undo.
+priv fn Board.restyle(mut b: Board) -> Option<u64> {
+    b.changed = true
+    let .Some(i) = b.picked else { return .None }
+    if !b.restyling {
+        b.push()
+        b.restyling = true
+    }
+    b.spoil(b.marks[i].bounds())
+    b.touch()
+    .Some(i)
+}
+
+pub fn Board.set_ink(mut b: Board, c: Rgb) {
+    b.ink = c
+    if std.mem.replace(mut b.typing, .None) is .Some(t) {
+        t.mark.ink = c
+        b.spoil(t.mark.text_box().grown(t.mark.size))
+        b.typing = .Some(t)
+        b.changed = true
+        return
+    }
+    if b.restyle() is .Some(i) { b.marks[i].ink = c }
+}
+
+pub fn Board.set_size(mut b: Board, v: f32) {
+    if std.mem.replace(mut b.typing, .None) is .Some(t) {
+        b.spoil(t.mark.text_box().grown(t.mark.size))
+        t.mark.size = std.f32.clamp(v, TEXT_MIN, TEXT_MAX)
+        b.text_size = t.mark.size
+        b.spoil(t.mark.text_box().grown(t.mark.size))
+        b.typing = .Some(t)
+        b.changed = true
+        return
+    }
+    if b.subject() == .Loupe {
+        b.zoom = std.f32.clamp(v, ZOOM_MIN, ZOOM_MAX)
+        if b.restyle() is .Some(i) {
+            b.marks[i].enlarge_to(v)
+            b.spoil(b.marks[i].bounds())
+        }
+        return
+    }
+    let text = b.subject() == .Text
+    let to = if text { std.f32.clamp(v, TEXT_MIN, TEXT_MAX) } else { std.f32.clamp(v, 1.0, STROKE_MAX) }
+    if text { b.text_size = to } else { b.stroke = to }
+    if b.restyle() is .Some(i) {
+        if text { b.marks[i].size = to } else { b.marks[i].width = to }
+        b.spoil(b.marks[i].bounds())
+    }
+}
+
+pub fn Board.set_filled(mut b: Board, on: bool) {
+    match b.subject() { .Arrow => b.both = on, .Text => b.plate = on, _ => b.filled = on }
+    if std.mem.replace(mut b.typing, .None) is .Some(t) {
+        t.mark.filled = on
+        b.spoil(t.mark.text_box().grown(t.mark.size))
+        b.typing = .Some(t)
+        b.changed = true
+        return
+    }
+    if b.restyle() is .Some(i) {
+        b.marks[i].filled = on
+        b.spoil(b.marks[i].bounds())
+    }
+}
+
+pub fn Board.set_alpha(mut b: Board, v: u8) {
+    if b.subject() == .Spot { b.dark = v } else { b.alpha = v }
+    if std.mem.replace(mut b.typing, .None) is .Some(t) {
+        t.mark.alpha = v
+        b.spoil(t.mark.text_box().grown(t.mark.size))
+        b.typing = .Some(t)
+        return
+    }
+    if b.restyle() is .Some(i) { b.marks[i].alpha = v }
+}
+
+/// The mouse let go of the option.
+pub fn Board.settle(mut b: Board) { b.restyling = false }
+
+// ---------------------------------------------------------------------------
+// Typing
+// ---------------------------------------------------------------------------
+
+/// The selected part of the text, in order.
+pub fn Typing.marked(t: Typing) -> (u64, u64) { (std.num.min<u64>(t.at, t.from), std.num.max<u64>(t.at, t.from)) }
+
+/// Puts `s` in place of what is selected.
+pub fn Typing.put(mut t: Typing, s: str) {
+    let m = t.marked()
+    let text = t.mark.text
+    let next = "${text[0..m.0]}$s${text[m.1..text.len()]}"
+    t.mark.text = next
+    t.at = m.0 + s.len()
+    t.from = t.at
+}
+
+/// Which line byte `at` is in, and where that line starts and ends.
+pub fn Typing.line(t: Typing, at: u64) -> (u64, u64, u64) {
+    let row: u64 = 0
+    let start: u64 = 0
+    for i in 0..at { if t.mark.text.byte(i) == 10 { row += 1; start = i + 1 } }
+    let end = at
+    while end < t.mark.text.len() && t.mark.text.byte(end) != 10 { end += 1 }
+    (row, start, end)
+}
+
+/// The place `n` letters into the line at `start`, or its end.
+priv fn along(text: str, start: u64, end: u64, n: u64) -> u64 {
+    let at = start
+    for _ in 0..n { if at < end { at = std.text.next_grapheme(text, at) } }
+    std.num.min<u64>(at, end)
+}
+
+/// Where the caret goes from `at`: a letter or a word to the left (`way` -1) or right (1).
+priv fn letter_from(text: str, at: u64, way: i32, word: bool) -> u64 {
+    let n = at
+    if way < 0 {
+        if !word { return if at == 0 { 0 } else { std.text.prev_grapheme(text, at) } }
+        while n > 0 && is_gap(text, n - 1) { n -= 1 }
+        while n > 0 && !is_gap(text, n - 1) { n -= 1 }
+        return n
+    }
+    if !word { return if at >= text.len() { text.len() } else { std.text.next_grapheme(text, at) } }
+    while n < text.len() && !is_gap(text, n) { n += 1 }
+    while n < text.len() && is_gap(text, n) { n += 1 }
+    n
+}
+
+priv fn is_gap(text: str, i: u64) -> bool { text.byte(i) == 32 || text.byte(i) == 10 }
+
+/// A key while typing. False when typing has nothing to do with it.
+pub fn Typing.key(mut t: Typing, code: i32, ctrl: bool, shift: bool) -> bool {
+    let text = t.mark.text.clone()
+    let m = t.marked()
+    let some = m.0 != m.1
+    let to: Option<u64> = .None
+    match code {
+        // Left, right; without Shift a selection collapses to its end first.
+        63234 => to = .Some(if some && !shift { m.0 } else { letter_from(text, t.at, -1, ctrl) })
+        63235 => to = .Some(if some && !shift { m.1 } else { letter_from(text, t.at, 1, ctrl) })
+        63232 | 63233 => {
+            let l = t.line(t.at)
+            let n: u64 = 0
+            let i = l.1
+            while i < t.at {
+                i = std.text.next_grapheme(text, i)
+                n += 1
+            }
+            if code == 63232 {
+                to = .Some(if l.0 == 0 { 0 } else { along(text, t.line(l.1 - 1).1, l.1 - 1, n) })
+            } else {
+                to = .Some(if l.2 >= text.len() { text.len() } else { along(text, l.2 + 1, t.line(l.2 + 1).2, n) })
+            }
+        }
+        63273 => to = .Some(if ctrl { 0 } else { t.line(t.at).1 })
+        63275 => to = .Some(if ctrl { text.len() } else { t.line(t.at).2 })
+        127 | 63272 => {
+            if !some { t.from = letter_from(text, t.at, if code == 127 { -1 } else { 1 }, ctrl) }
+            t.put("")
+            return true
+        }
+        _ => {}
+    }
+    if to is .Some(at) {
+        t.at = at
+        if !shift { t.from = at }
+        return true
+    }
+    false
+}
+
+/// The nearest multiple of 45 degrees from `a`.
+priv fn even_angle(a: Dot, p: Dot) -> Dot {
+    let len = a.far(p)
+    let step = TAU / 8.0
+    let q = std.f32.sin_cos(std.f32.round(std.f32.atan2(p.y - a.y, p.x - a.x) / step) * step)
+    dot(a.x + q.1 * len, a.y + q.0 * len)
+}
+
+/// As wide as it is high.
+priv fn even_box(a: Dot, p: Dot) -> Dot {
+    let dx = p.x - a.x
+    let dy = p.y - a.y
+    let m = std.f32.max(std.f32.abs(dx), std.f32.abs(dy))
+    dot(a.x + (if dx < 0.0 { -m } else { m }), a.y + (if dy < 0.0 { -m } else { m }))
+}
+
+test "asks only when work would be lost" {
+    let b = Board { w: 200.0, h: 100.0 }
+    assert !b.ask_close()
+    b.take(.Step)
+    b.press(dot(20.0, 20.0), 1.0)
+    b.release()
+    assert b.ask_close() && b.asking && b.ask_close()
+    // Undone, it is as it was opened.
+    b.undo()
+    assert !b.ask_close() && !b.asking
+    b.redo()
+    assert b.ask_close()
+    // In a file: the question goes away. One more mark: it is back.
+    let state = b.state
+    b.saved(state)
+    assert !b.asking && !b.ask_close()
+    b.press(dot(60.0, 20.0), 1.0)
+    b.release()
+    assert b.ask_close() && b.marks[1].n == 2
+    // Saving finished for the version before this mark.
+    b.saved(state)
+    assert b.asking
+    b.undo()
+    assert !b.ask_close()
+}
+
+test "unfinished text counts as work" {
+    let b = Board { w: 200.0, h: 100.0 }
+    b.take(.Text)
+    b.press(dot(20.0, 20.0), 1.0)
+    let .Some(t) = std.mem.replace(mut b.typing, .None) else { return }
+    t.put("typed")
+    b.typing = .Some(t)
+    assert b.ask_close() && b.marks.len() == 1 && b.marks[0].text == "typed"
+    // One with nothing in it goes away.
+    b.press(dot(90.0, 60.0), 1.0)
+    b.press(dot(90.0, 60.0), 1.0)
+    assert b.marks.len() == 1 && b.typing is .None
+}
+
+test "options change only what they name" {
+    let b = Board { w: 200.0, h: 100.0 }
+    b.take(.Rect)
+    b.set_size(9.0)
+    b.press(dot(10.0, 10.0), 1.0)
+    b.motion(dot(80.0, 60.0), false)
+    b.release()
+    // The next one would be thinner, but this one keeps its width when recoloured.
+    b.set_size(3.0)
+    b.take(.Select)
+    b.press(dot(10.0, 30.0), 2.0)
+    b.release()
+    assert b.subject() == .Rect && b.size_now() == 9.0
+    b.set_ink(rgb(1, 2, 3))
+    b.settle()
+    assert b.marks[0].ink == rgb(1, 2, 3) && b.marks[0].width == 9.0
+    b.set_filled(true)
+    b.settle()
+    assert b.marks[0].filled
+    b.undo()
+    assert !b.marks[0].filled && b.marks[0].ink == rgb(1, 2, 3)
+}
+
+test "marks are drawn, moved and pulled" {
+    let b = Board { w: 300.0, h: 200.0 }
+    b.press(dot(10.0, 10.0), 2.0)
+    b.motion(dot(80.0, 14.0), true)
+    b.release()
+    assert b.marks.len() == 1 && std.f32.abs(b.marks[0].b.y - 10.0) < 0.01
+    // A click leaves nothing behind.
+    b.press(dot(150.0, 150.0), 2.0)
+    b.release()
+    assert b.marks.len() == 1 && b.done.len() == 1
+    b.take(.Select)
+    b.press(dot(40.0, 10.0), 2.0)
+    b.motion(dot(45.0, 30.0), false)
+    b.release()
+    assert b.marks[0].a == dot(15.0, 30.0) && b.done.len() == 2
+    b.press(b.marks[0].b, 2.0)
+    b.motion(dot(200.0, 90.0), false)
+    b.release()
+    assert b.marks[0].b == dot(200.0, 90.0) && b.marks[0].a == dot(15.0, 30.0)
+    // A box pulled past its opposite corner and back.
+    b.take(.Rect)
+    b.press(dot(100.0, 100.0), 2.0)
+    b.motion(dot(140.0, 130.0), false)
+    b.release()
+    b.take(.Select)
+    b.press(dot(100.0, 115.0), 3.0)
+    b.release()
+    b.press(dot(140.0, 130.0), 2.0)
+    b.motion(dot(90.0, 95.0), false)
+    b.motion(dot(80.0, 60.0), false)
+    b.motion(dot(150.0, 160.0), false)
+    b.release()
+    assert span(b.marks[1].a, b.marks[1].b) == Span { x0: 100.0, y0: 100.0, x1: 150.0, y1: 160.0 }
+    b.delete()
+    assert b.marks.len() == 1
+}
+
+test "the crop stays in the picture and undoes" {
+    let b = Board { w: 300.0, h: 200.0 }
+    b.take(.Crop)
+    b.press(dot(250.4, 20.0), 2.0)
+    b.motion(dot(900.0, -40.0), false)
+    b.release()
+    assert b.crop == .Some(area(250, 0, 50, 20))
+    b.press(dot(10.0, 10.0), 2.0)
+    b.motion(dot(12.0, 11.0), false)
+    b.release()
+    assert b.crop is .None
+    b.undo()
+    assert b.crop == .Some(area(250, 0, 50, 20))
+    b.uncrop()
+    b.undo()
+    assert b.crop is .Some(_)
+}
+
+test "layers" {
+    let b = Board { w: 400.0, h: 300.0 }
+    for i in 0..3 {
+        b.take(.Rect)
+        b.press(dot(20.0 + 60.0 * i.to_f32(), 20.0), 2.0)
+        b.motion(dot(60.0 + 60.0 * i.to_f32(), 60.0), false)
+        b.release()
+    }
+    b.choose(0)
+    b.order(1)
+    assert b.picked == .Some(1) && b.marks[1].a == dot(20.0, 20.0)
+    b.order(-1)
+    b.order(-1)
+    assert b.picked == .Some(0) && b.marks[0].a == dot(20.0, 20.0)
+    b.double()
+    assert b.marks.len() == 4 && b.picked == .Some(3) && b.marks[3].a == dot(28.0, 28.0)
+    assert b.nudge(1.0, 0.0) && b.marks[3].a == dot(29.0, 28.0)
+    b.hide(3)
+    assert b.find(dot(29.0, 40.0), 2.0) is .None
+    // Turned: the marks are in the picture now. Undone, they are marks again.
+    b.rebase(1, 300.0, 400.0)
+    assert b.marks.len() == 0 && b.w == 300.0 && b.dirty()
+    b.undo()
+    assert b.marks.len() == 4 && b.w == 400.0 && b.base == 0
+}
+
+test "what changes the picture stays under what is drawn on it" {
+    let b = Board { w: 400.0, h: 300.0 }
+    for t in [Tool.Rect, Tool.Soft, Tool.Spot, Tool.Erase] {
+        b.take(t)
+        b.press(dot(20.0, 20.0), 2.0)
+        b.motion(dot(60.0, 60.0), false)
+        b.release()
+    }
+    assert b.marks[0].tool == .Soft && b.marks[1].tool == .Erase && b.marks[2].tool == .Spot && b.marks[3].tool == .Rect
+    b.choose(1)
+    assert !b.can_order(1) && b.can_order(-1)
+    b.double()
+    assert b.picked == .Some(2) && b.marks[2].tool == .Erase
+}
+
+test "a detail, a colour and a part to read" {
+    let b = Board { w: 400.0, h: 300.0 }
+    b.take(.Loupe)
+    b.press(dot(20.0, 100.0), 2.0)
+    b.motion(dot(60.0, 120.0), false)
+    b.release()
+    assert b.marks.len() == 1 && b.marks[0].way.len() == 2 && span(b.marks[0].a, b.marks[0].b).w() == 80.0
+    b.take(.Picker)
+    b.press(dot(5.0, 6.0), 2.0)
+    assert b.pick == .Some(dot(5.0, 6.0)) && b.before == .Loupe && b.marks.len() == 1
+    b.take(.Read)
+    b.press(dot(5.0, 6.0), 2.0)
+    b.motion(dot(900.0, 26.0), false)
+    b.release()
+    assert b.read == .Some(area(5, 6, 395, 20)) && b.marks.len() == 1
+    let back = Backdrop { kind: 2, room: 10.0 }
+    b.set_back(back)
+    b.settle()
+    assert b.shown() == Span { x0: -30.0, y0: -30.0, x1: 430.0, y1: 330.0 }
+    b.take(.Crop)
+    assert b.shown() == Span { x1: 400.0, y1: 300.0 }
+}
+
+test "typing" {
+    let t = Typing { mark: Mark { tool: .Text } }
+    t.put("two words")
+    assert t.key(63234, true, false) && t.at == 4
+    t.put("new ")
+    assert t.mark.text == "two new words" && t.at == 8
+    let _ = t.key(63275, false, false)
+    t.put("\nand a line")
+    let _ = t.key(63232, false, false)
+    assert t.line(t.at).0 == 0 && t.at == 10
+    let _ = t.key(63233, false, true)
+    assert t.marked() == (10, 24)
+    let _ = t.key(127, false, false)
+    assert t.mark.text == "two new wo" && t.at == 10
+    let _ = t.key(127, true, false)
+    assert t.mark.text == "two new "
+    let _ = t.key(63273, false, false)
+    let _ = t.key(63272, false, false)
+    assert t.mark.text == "wo new " && t.key(65, false, false) == false
+}

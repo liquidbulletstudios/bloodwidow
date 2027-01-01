@@ -1,0 +1,249 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Recording an area as a video. The work is done by a process of its own (win/record_win.c), so
+/// that captures stay as quick, and the program as small, as they are; here it is started, told what
+/// to do and listened to. Beside the area is a small bar with the time and the buttons.
+namespace bloodwidow
+
+pub struct Film {
+    process: u64 = 0
+    thread: u32 = 0
+    path: str = ""
+    /// None while the area is still being chosen: the process gets ready meanwhile.
+    at: Option<Area> = .None
+    remote: Vec<Remote> = []
+    ring: u64 = 0
+    seconds: u64 = 0
+    running: bool = false
+    paused: bool = false
+    /// It was told to finish.
+    ending: bool = false
+    /// Time to give up on it then.
+    until: u64 = 0
+}
+
+priv const FILM_PAUSE: u32 = 0x8001
+priv const FILM_GO_ON: u32 = 0x8002
+priv const FILM_STOP: u32 = 0x8003
+priv const FILM_DISCARD: u32 = 0x8004
+priv const FILM_PLACE: u32 = 0x8005
+priv const FILM_SIZE: u32 = 0x8006
+/// How often it is looked after.
+priv const FILM_MIND: u64 = 1_000_000_000
+
+/// "Widow 2026-12-31 140512.mp4" in the user's videos. A test's go to its own folder.
+priv fn film_path() -> str needs { All } {
+    let dir = if test_home() is .Some(h) { "$h\\videos" } else { "${known_folder(14)}\\Blood Widow" }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+    let t = LocalTime {}
+    Win.local_time(mut t)
+    let name = file_name(t)
+    "$dir\\${name[0..name.len() - 4]}.mp4"
+}
+
+/// Starts the process; without an area it waits for one.
+priv fn App.start_film(mut a: App, at: Option<Area>) -> bool needs { All } {
+    let path = film_path()
+    let r = at ?? Area {}
+    let s = a.settings
+    let line = wide("\"${exe_path()}\" --film ${a.host.hwnd} ${Win.thread()} ${r.x} ${r.y} ${r.w} ${r.h} ${s.film_rate} ${bit(s.film_sound)} ${bit(s.film_mic)} ${bit(s.film_pointer)} \"$path\"")
+    let info = StartInfo {}
+    let got = Started {}
+    if Win.new_process(0, mut line, 0, 0, 0, 0x08000000, 0, 0, info, mut got) == 0 { return false }
+    let _ = Win.close_handle(got.main)
+    a.films.push(Film { process: got.process, thread: got.thread, path })
+    true
+}
+
+priv fn bit(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+/// The shortcut: asks for an area to record, or ends the recording there is.
+pub fn App.film_key(mut a: App) needs { All } {
+    if a.films.len() > 0 && a.films[0].at is .Some(_) {
+        a.tell_film(FILM_STOP)
+        return
+    }
+    if a.overlay.live || a.scrolls.len() > 0 { return }
+    a.capture(.None, .Some(.Record))
+    if a.overlay.live && a.films.len() == 0 { let _ = a.start_film(.None) }
+}
+
+/// Records what is at `r` from now on.
+pub fn App.begin_film(mut a: App, r: Area) needs { All } {
+    if a.films.len() > 0 && a.films[0].at is .Some(_) { return }
+    if a.films.len() == 0 {
+        if !a.start_film(.Some(r)) {
+            a.actions.push(.Say { m: Message.plain("Recording failed", "The recorder could not be started.") })
+            return
+        }
+    } else {
+        let _ = Win.post_thread(a.films[0].thread, FILM_PLACE, as_word(r.x), r.y.to_i64())
+        let _ = Win.post_thread(a.films[0].thread, FILM_SIZE, as_word(r.w), r.h.to_i64())
+    }
+    a.films[0].at = .Some(r)
+    if Remote.open(.Record, r, a.look, a.trial) is .Some(m) {
+        m.say("", "Starting", true)
+        // Around a whole display there is no room for a frame; on the next one it would only be odd.
+        let whole = false
+        for s in a.freezer.screens { if s.rect.overlap(r) is .Some(o) && o == s.rect { whole = true } }
+        if !whole { a.films[0].ring = Win.ring(r.x, r.y, r.w, r.h, std.num.max<i32>(std.f32.round(2.0 * m.scale).to_i32(), 2), colour_ref(a.look.p.selection)) }
+        a.films[0].remote.push(move m)
+    }
+    a.note("recording ${r.w} x ${r.h} to ${a.films[0].path}")
+}
+
+/// The bits of a number that may be below 0, for a message.
+@overflow(wrap)
+priv fn as_word(n: i32) -> u64 { n.to_i64().to_u64() }
+
+pub fn App.tell_film(mut a: App, what: u32) needs { All } {
+    if a.films.len() == 0 { return }
+    if what == FILM_STOP || what == FILM_DISCARD {
+        if a.films[0].ending { return }
+        a.films[0].ending = true
+        a.films[0].until = std.perf.now_ns() + 20_000_000_000
+        a.hide_film()
+    }
+    // One that has only just begun can't be spoken to yet.
+    if Win.post_thread(a.films[0].thread, what, 0, 0) == 0 && a.films[0].ending { a.drop_film(true) }
+}
+
+/// Takes the bar and the frame away.
+priv fn App.hide_film(mut a: App) needs { All } {
+    if a.films[0].ring != 0 { let _ = Win.destroy_window(a.films[0].ring) }
+    a.films[0].ring = 0
+    for i in 0..a.films[0].remote.len() { a.films[0].remote[i].close() }
+    a.films[0].remote = []
+}
+
+priv fn App.drop_film(mut a: App, end: bool) needs { All } {
+    if a.films.len() == 0 { return }
+    a.hide_film()
+    if end { let _ = Win.end_process(a.films[0].process, 0) }
+    let _ = Win.close_handle(a.films[0].process)
+    a.films = []
+    a.rouse()
+}
+
+/// No area was chosen: the process that was getting ready isn't needed.
+pub fn App.film_unwanted(mut a: App) needs { All } {
+    if a.films.len() == 0 || a.films[0].at is .Some(_) { return }
+    if Win.post_thread(a.films[0].thread, FILM_DISCARD, 0, 0) == 0 { let _ = Win.end_process(a.films[0].process, 0) }
+    let _ = Win.close_handle(a.films[0].process)
+    a.films = []
+}
+
+/// What the process has to say.
+pub fn App.film_said(mut a: App, what: u64, value: u64) needs { All } {
+    if a.films.len() == 0 { return }
+    match what {
+        1 => {
+            a.films[0].running = true
+            a.film_time()
+            a.note("recording runs, $value")
+            if value & 6 != 0 && a.films[0].remote.len() > 0 {
+                let of = if value & 6 == 6 { "sound" } else if value & 2 != 0 { "the microphone" } else { "the computer’s sound" }
+                a.actions.push(.Say { m: Message.plain("Recording without $of", "Windows didn’t let Blood Widow use it.") })
+            }
+        }
+        2 => {
+            a.films[0].seconds = value
+            a.film_time()
+        }
+        3 => {
+            let path = a.films[0].path.clone()
+            a.drop_film(false)
+            if value > 1 << 60 {
+                a.note("recording discarded")
+                return
+            }
+            let full = value >> 40 & 1 == 1
+            let long = clock_of((value & 0xFFFFFFFF) / 1000)
+            let copied = a.host.copy_file(path)
+            a.note("recording done, $long")
+            let body = if full { "It stopped after $long: the disk is almost full." } else if copied { "$long long, ready to paste as a file." } else { "$long long." }
+            a.actions.push(.Say { m: Message { title: "Recording saved", body, saved: path } })
+        }
+        _ => {
+            a.drop_film(false)
+            a.note("recording failed, $value")
+            a.actions.push(.Say { m: Message.plain("Recording failed", film_trouble(value)) })
+        }
+    }
+}
+
+priv fn film_trouble(why: u64) -> str {
+    match why {
+        1 => "This Windows has no media features. The Media Feature Pack from Microsoft adds them."
+        2 => "The graphics card can’t be used."
+        3 => "Neither the graphics card nor Windows can make this video."
+        4 => "The screen could not be read."
+        6 => "The disk is full."
+        _ => "The file could not be written."
+    }
+}
+
+priv fn App.film_time(mut a: App) {
+    if a.films[0].remote.len() == 0 { return }
+    a.films[0].remote[0].say("", clock_of(a.films[0].seconds), a.films[0].paused)
+}
+
+/// "1:02:07"
+priv fn clock_of(s: u64) -> str {
+    let m = s / 60
+    if m < 60 { return "$m:${two((s % 60).to_u16())}" }
+    "${m / 60}:${two((m % 60).to_u16())}:${two((s % 60).to_u16())}"
+}
+
+/// Does what its buttons ask for and sees whether it still runs. Gives the time to look again.
+pub fn App.film_on(mut a: App, now: u64) -> u64 needs { All } {
+    if a.films.len() == 0 { return 0 }
+    if a.films[0].at is .None && !a.overlay.live {
+        a.film_unwanted()
+        return 0
+    }
+    if a.films[0].remote.len() > 0 {
+        for m in std.mem.replace(mut a.films[0].remote[0].view.asked, []) {
+            match m {
+                .Stop => a.tell_film(FILM_STOP)
+                .Drop => a.tell_film(FILM_DISCARD)
+                .Pause => {
+                    if a.films.len() == 0 || !a.films[0].running { continue }
+                    a.films[0].paused = !a.films[0].paused
+                    a.tell_film(if a.films[0].paused { FILM_PAUSE } else { FILM_GO_ON })
+                    a.film_time()
+                }
+            }
+            if a.films.len() == 0 { return 0 }
+        }
+    }
+    // Its last word may still be on the way when it is gone.
+    if Win.wait_for(a.films[0].process, 0) == 0 {
+        if a.films[0].until == 0 || a.films[0].until > now + 1_000_000_000 {
+            a.films[0].until = now + 900_000_000
+            a.films[0].ending = true
+        } else if now >= a.films[0].until {
+            a.film_said(4, 5)
+            return 0
+        }
+        return a.films[0].until
+    }
+    if a.films[0].ending && now >= a.films[0].until {
+        a.drop_film(true)
+        a.actions.push(.Say { m: Message.plain("Recording failed", film_trouble(5)) })
+        return 0
+    }
+    now + FILM_MIND
+}
+
+/// The program ends: what was recorded is kept.
+pub fn App.close_film(mut a: App) needs { All } {
+    if a.films.len() == 0 { return }
+    if a.films[0].at is .None { return a.film_unwanted() }
+    a.tell_film(FILM_STOP)
+    if a.films.len() == 0 { return }
+    let _ = Win.wait_for(a.films[0].process, 5000)
+    a.drop_film(false)
+}
+
+test "the length of a recording" { assert clock_of(0) == "0:00" && clock_of(75) == "1:15" && clock_of(3727) == "1:02:07" }

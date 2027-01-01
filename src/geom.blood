@@ -1,0 +1,72 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+namespace bloodwidow
+
+/// A point of the desktop, in physical pixels.
+@derive(Copy, Eq, Show)
+pub struct Spot { x: i32 = 0, y: i32 = 0 }
+
+/// A rectangle of the desktop, in physical pixels: `r()` and `b()` are the first pixels past it.
+@derive(Copy, Eq, Show)
+pub struct Area { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+
+priv fn spot(x: i32, y: i32) -> Spot { Spot { x, y } }
+
+priv fn area(x: i32, y: i32, w: i32, h: i32) -> Area { Area { x, y, w, h } }
+
+pub fn Area.r(a: Area) -> i32 { a.x + a.w }
+
+pub fn Area.b(a: Area) -> i32 { a.y + a.h }
+
+pub fn Area.mid(a: Area) -> Spot { spot(a.x + a.w / 2, a.y + a.h / 2) }
+
+pub fn Area.has(a: Area, p: Spot) -> bool { p.x >= a.x && p.y >= a.y && p.x < a.r() && p.y < a.b() }
+
+/// The rectangle whose opposite corner pixels are `p` and `q`, both included.
+priv fn area_between(p: Spot, q: Spot) -> Area {
+    let x = std.num.min<i32>(p.x, q.x)
+    let y = std.num.min<i32>(p.y, q.y)
+    area(x, y, std.num.max<i32>(p.x, q.x) - x + 1, std.num.max<i32>(p.y, q.y) - y + 1)
+}
+
+pub fn Area.overlap(a: Area, o: Area) -> Option<Area> {
+    let x = std.num.max<i32>(a.x, o.x)
+    let y = std.num.max<i32>(a.y, o.y)
+    let r = std.num.min<i32>(a.r(), o.r())
+    let b = std.num.min<i32>(a.b(), o.b())
+    if r > x && b > y { .Some(area(x, y, r - x, b - y)) } else { .None }
+}
+
+/// The smallest rectangle around both.
+pub fn Area.around(a: Area, o: Area) -> Area {
+    if a.w <= 0 || a.h <= 0 { return o }
+    if o.w <= 0 || o.h <= 0 { return a }
+    let x = std.num.min<i32>(a.x, o.x)
+    let y = std.num.min<i32>(a.y, o.y)
+    area(x, y, std.num.max<i32>(a.r(), o.r()) - x, std.num.max<i32>(a.b(), o.b()) - y)
+}
+
+/// The nearest pixel inside.
+pub fn Area.nearest(a: Area, p: Spot) -> Spot {
+    spot(std.num.clamp<i32>(p.x, a.x, a.r() - 1), std.num.clamp<i32>(p.y, a.y, a.b() - 1))
+}
+
+/// Moved (and only if too big, shrunk) to lie inside `o`.
+pub fn Area.kept_in(a: Area, o: Area) -> Area {
+    let w = std.num.min<i32>(a.w, o.w)
+    let h = std.num.min<i32>(a.h, o.h)
+    area(std.num.clamp<i32>(a.x, o.x, o.r() - w), std.num.clamp<i32>(a.y, o.y, o.b() - h), w, h)
+}
+
+/// Grown by `n` on every side.
+pub fn Area.grown(a: Area, n: i32) -> Area { area(a.x - n, a.y - n, a.w + n * 2, a.h + n * 2) }
+
+pub fn Area.moved(a: Area, dx: i32, dy: i32) -> Area { area(a.x + dx, a.y + dy, a.w, a.h) }
+
+/// Squared distance from `p` to the nearest pixel.
+pub fn Area.far2(a: Area, p: Spot) -> i64 {
+    let q = a.nearest(p)
+    let dx = (p.x - q.x).to_i64()
+    let dy = (p.y - q.y).to_i64()
+    dx * dx + dy * dy
+}

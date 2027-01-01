@@ -1,0 +1,408 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Work that would hold up the windows: packing pictures, reading and writing files, asking for
+/// a file. It is done on threads of its own; the hidden window hears when something is ready.
+namespace bloodwidow
+
+/// A picture several parts of the program hold on to, and what has been made of it since.
+pub struct Kept {
+    /// The pixels; let go of once the PNG is there and nobody is likely to need them soon.
+    pic: Pic = Pic {}
+    png: Vec<u8> = []
+    /// A small one for the main window.
+    thumb: Pic = Pic {}
+    /// The small one packed, for as long as nobody looks at it.
+    folded: Vec<u8> = []
+    w: u32 = 0
+    h: u32 = 0
+    holders: u32 = 1
+    /// How many are at work on the pixels where they lie, without a copy: until they are done,
+    /// the pixels stay.
+    reading: u32 = 0
+}
+
+/// A handle to a kept picture, good on every thread. Whoever holds on to it says so with `hold`
+/// and lets go with `drop`.
+@derive(Copy, Eq)
+pub struct Shot { raw: u64 = 0 }
+
+pub fn Shot.new(move p: Pic) -> Shot {
+    let w = p.w
+    let h = p.h
+    Shot { raw: std.hot.box_new_shared<Kept>(Kept { pic: move p, w, h }) }
+}
+
+pub fn Shot.is_none(s: Shot) -> bool { s.raw == 0 }
+
+/// Runs `f` on the picture. Another thread may be copying it just then: that takes a few
+/// milliseconds at most and is waited for.
+pub fn Shot.with<R>(s: Shot, f: (mut Kept) -> R from { f }) -> Option<R> needs { Proc } {
+    if s.raw == 0 { return .None }
+    loop {
+        match std.hot.try_box_claim<Kept>(s.raw) {
+            .Claimed { value } => {
+                let k = move value
+                let r = f(mut k)
+                std.hot.box_put<Kept>(s.raw, move k)
+                return .Some(r)
+            }
+            .Busy => Proc.nap(1)
+            .Invalid => return .None
+        }
+    }
+}
+
+pub fn Shot.hold(s: Shot) -> Shot needs { Proc } {
+    let _ = s.with({ mut k => k.holders += 1 })
+    s
+}
+
+pub fn Shot.drop(mut s: Shot) needs { Proc } {
+    let left = s.with({ mut k =>
+        k.holders -= 1
+        k.holders
+    })
+    if left is .Some(n) { if n == 0 { let _ = std.hot.try_box_drop<Kept>(s.raw) } }
+    s.raw = 0
+}
+
+pub fn Shot.size(s: Shot) -> (u32, u32) needs { Proc } { s.with({ mut k => (k.w, k.h) }) ?? (0, 0) }
+
+/// A copy of the picture: from the pixels if they are still there, else from the PNG.
+pub fn Shot.pic(s: Shot) -> Pic needs { Proc } {
+    s.with({ mut k => if k.pic.px.len() > 0 { k.pic.clone() } else { Pic.from_file(k.png) ?? Pic {} } }) ?? Pic {}
+}
+
+/// Packs the small one, when nothing has happened for a while.
+pub fn Shot.fold(s: Shot) needs { Proc } {
+    let _ = s.with({ mut k =>
+        if k.thumb.w > 0 {
+            if k.folded.len() == 0 { k.folded = k.thumb.to_png() }
+            if k.folded.len() > 0 { k.thumb = Pic {} }
+        }
+    })
+}
+
+/// Where the pixels lie, how wide and how high: for work on them without a copy of them (a
+/// capture of a large display is 33 MB). They stay there until `read_done`. 0 where there are none.
+priv fn Shot.read(s: Shot) -> (u64, u32, u32) needs { Proc } {
+    s.with({ mut k =>
+        if k.pic.w > 0 && k.pic.h > 0 && k.pic.px.len() >= k.pic.w.to_u64() * k.pic.h.to_u64() * 4 {
+            k.reading += 1
+            (Proc.where_is(k.pic.px), k.pic.w, k.pic.h)
+        } else {
+            (0u64, 0u32, 0u32)
+        }
+    }) ?? (0u64, 0u32, 0u32)
+}
+
+priv fn Shot.read_done(s: Shot) needs { Proc } {
+    let _ = s.with({ mut k => if k.reading > 0 { k.reading -= 1 } })
+}
+
+/// The PNG, made now if nobody has yet.
+pub fn Shot.png(s: Shot) -> Vec<u8> needs { Proc } {
+    let done = s.with({ mut k => k.png.clone() }) ?? []
+    if done.len() > 0 { return done }
+    let at = s.read()
+    // No pixels: then somebody has made it in between.
+    if at.0 == 0 { return s.with({ mut k => k.png.clone() }) ?? [] }
+    let handle: u64 = 0
+    let n = Proc.png_at(at.0, at.1, at.2, 0, mut handle)
+    let made = std.Vec.zeroed_u8(n)
+    if n > 0 { Proc.png_take(handle, mut made, n) }
+    s.read_done()
+    let _ = s.with({ mut k => if k.png.len() == 0 { k.png = made.clone() } })
+    made
+}
+
+/// Makes the PNG and the small copy, where they are missing: straight from the pixels where they
+/// lie, which stay free for everybody else meanwhile.
+pub fn Shot.pack(s: Shot) needs { Proc } {
+    let have = s.with({ mut k => k.png.len() > 0 && (k.thumb.w > 0 || k.folded.len() > 0) }) ?? true
+    if have { return }
+    let at = s.read()
+    if at.0 == 0 { return }
+    // The small one first: the main window is waiting for it.
+    let to = size_within(at.1, at.2, THUMB_W, THUMB_H)
+    let small = Pic.blank(to.0, to.1)
+    Proc.shrink_at(at.0, at.1, at.2, mut small.px, to.0, to.1)
+    let _ = s.with({ mut k => k.thumb = small.clone() })
+    let handle: u64 = 0
+    let n = Proc.png_at(at.0, at.1, at.2, 0, mut handle)
+    let png = std.Vec.zeroed_u8(n)
+    if n > 0 { Proc.png_take(handle, mut png, n) }
+    s.read_done()
+    let _ = s.with({ mut k => if k.png.len() == 0 { k.png = png.clone() } })
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+/// Small copies for the main window fit in this (about twice a tile, for sharp large scales).
+priv const THUMB_W: u32 = 480
+priv const THUMB_H: u32 = 300
+
+pub enum Job {
+    /// Make the PNG and the small copy. The job holds on to the picture, like every job with one.
+    Pack { shot: Shot }
+    /// Ask where to save it. `of` and `version` say which editor this is for.
+    Save { shot: Shot, owner: u64, of: u64, version: u64, name: str }
+    /// Save it there.
+    Write { shot: Shot, path: str, of: u64, version: u64 }
+    /// Ask for a picture to open.
+    /// `into` is the editor it is to be put into, 0 for a new one.
+    Ask { owner: u64, into: u64 }
+    /// Open this one.
+    Read { path: str, into: u64 }
+    /// Read text or codes in it.
+    Look { shot: Shot, what: Sought, at: Option<Area> }
+    /// Find what is private in the picture number `base` of editor `of`.
+    Hunt { shot: Shot, of: u64, base: u64 }
+    /// Read the desktop pictures of these displays. They come one by one, as `Done.Wall`.
+    Walls { list: Vec<Area>, spare: str }
+}
+
+pub enum Done {
+    Packed
+    /// The thread that asks is there.
+    Asker { thread: u32 }
+    /// What the user answered: where to save, what to open, or that they thought better of it.
+    Place { shot: Shot, path: str, of: u64, version: u64 }
+    Picked { path: str, into: u64 }
+    NoAnswer
+    Saved { path: str, of: u64, version: u64 }
+    Opened { shot: Shot, into: u64 }
+    Seen { found: Found, at: Option<Area> }
+    Hunted { leaks: Vec<Leak>, why: str, of: u64, base: u64 }
+    Failed { title: str, why: str }
+    Wall { wall: Wall }
+    Nothing
+}
+
+/// What a thread of its own is given: where its jobs come from, and where what is done goes.
+linear struct Duty { jobs: std.sync.Channel<Job>, done: std.sync.Sink<Done>, host: u64, asks: bool }
+
+/// Starts such a thread. They are threads of Windows and not tasks: as long as tasks wait for
+/// something outside, Blood looks after them several times a second, all day.
+priv fn hire(move d: Duty) -> Option<std.sys.Thread<()>> needs { Win, Com, Proc, std.sys.Fs, std.sys.Threads } {
+    match std.sys.Thread.spawn(move d, std.sys.Thread.Options {}, { move d =>
+        let Duty { jobs, done, host, asks } = move d
+        if asks { ask(jobs, done, host) } else { work(jobs, done, host) }
+        std.sync.Sink.release(move done)
+        std.sync.Channel.release(move jobs)
+    }) {
+        .Ok(t) => .Some(t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let Duty { jobs, done, host: _, asks: _ } = move arg
+            std.sync.Sink.release(move done)
+            std.sync.Channel.release(move jobs)
+            .None
+        }
+    }
+}
+
+/// Asks the user (file dialogs) until the channel closes, on a thread of its own, so that nothing
+/// else has to wait. A dialog leaves hidden windows behind that belong to this thread: Windows and
+/// other programs send them messages and wait for an answer, so it listens while there is nothing
+/// to ask. It is woken by an empty message.
+priv fn ask(talks: std.sync.Channel<Job>, done: std.sync.Sink<Done>, host: u64) needs { Win, Com, Proc, std.sys.Fs } {
+    let _ = Win.com_start(0, 2)
+    let _ = done.send(.Asker { thread: Win.thread() })
+    let _ = Win.post(host, WM_DONE, 0, 0)
+    loop {
+        let m = Msg {}
+        while Win.next_message(mut m, 0, 0, 0, 1) != 0 { let _ = Win.dispatch(m) }
+        match talks.try_recv() {
+            .Ok(job) => {
+                let _ = done.send(do_job(move job))
+                let _ = Win.post(host, WM_DONE, 0, 0)
+                continue
+            }
+            .Err(e) => { if e is .Closed { return } }
+        }
+        let _ = Win.wait_any(0, [0], 0xFFFFFFFF, 0x04FF, 4)
+    }
+}
+
+/// Does what comes in until the channel closes.
+priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Sink<Done>, host: u64) needs { Win, Com, Proc, std.sys.Fs } {
+    let _ = Win.com_start(0, 0)
+    loop {
+        let job = try { jobs.recv()? } catch { _ => return }
+        if job is .Walls { list, spare } {
+            read_walls(list, spare) { move w =>
+                let _ = done.send(.Wall { wall: move w })
+                let _ = Win.post(host, WM_DONE, 0, 0)
+            }
+            continue
+        }
+        let r = do_job(move job)
+        if !(r is .Nothing) {
+            let _ = done.send(move r)
+            let _ = Win.post(host, WM_DONE, 0, 0)
+        }
+    }
+}
+
+priv fn do_job(move job: Job) -> Done needs { Win, Proc, std.sys.Fs } {
+    match move job {
+        .Pack { shot } => {
+            let s = shot
+            s.pack()
+            s.drop()
+            .Packed
+        }
+        .Save { shot, owner, of, version, name } => {
+            let s = shot
+            // A test copy can say where, instead of asking.
+            let path = if name.starts_with("=") { name[1..name.len()].clone() } else { ask_save(owner, name) }
+            if path.len() == 0 {
+                s.drop()
+                return .NoAnswer
+            }
+            .Place { shot: s, path, of, version }
+        }
+        .Write { shot, path, of, version } => {
+            let s = shot
+            let why = write_picture(s, path)
+            s.drop()
+            if why.len() > 0 { .Failed { title: "Save failed", why } } else { .Saved { path, of, version } }
+        }
+        .Ask { owner, into } => {
+            let path = ask_open(owner)
+            if path.len() == 0 { .NoAnswer } else { .Picked { path, into } }
+        }
+        .Read { path, into } => read_picture(path, into)
+        .Look { shot, what, at } => {
+            let s = shot
+            let p = s.pic()
+            s.drop()
+            .Seen { found: read_out(p, what), at }
+        }
+        .Hunt { shot, of, base } => {
+            let s = shot
+            let p = s.pic()
+            s.drop()
+            let r = hunt(p)
+            .Hunted { leaks: r.0.clone(), why: r.1.clone(), of, base }
+        }
+        .Walls { .. } => .Nothing
+    }
+}
+
+priv fn read_picture(path: str, into: u64) -> Done needs { Proc, std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .Failed { title: "Can't open file", why: "$path: it could not be read." } }
+    match Pic.from_file(bytes) {
+        .Some(p) => .Opened { shot: Shot.new(move p), into }
+        .None => .Failed { title: "Can't open file", why: "$path: this is not a picture Blood Widow can read." }
+    }
+}
+
+/// Writes a picture in the format its name asks for. Gives what went wrong, or "".
+priv fn write_picture(s: Shot, path: str) -> str needs { Proc, std.sys.Fs } {
+    let low = std.text.ascii_lower_str(path)
+    let bytes: Vec<u8> = if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        let p = s.pic()
+        try { image.jpeg_encode(image.Image { w: p.w, h: p.h, pixels: swapped(p.px) }, 92)? } catch { _ => [] }
+    } else if low.ends_with(".bmp") {
+        let p = s.pic()
+        try { image.bmp_encode(image.Image { w: p.w, h: p.h, pixels: swapped(p.px) })? } catch { _ => [] }
+    } else {
+        s.png()
+    }
+    if bytes.len() == 0 { return "The picture could not be packed." }
+    let ok = try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
+    if ok { "" } else { "$path could not be written." }
+}
+
+// ---------------------------------------------------------------------------
+// File dialogs
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct FileDialog {
+    size: u32 = 152, owner: u64 = 0, inst: u64 = 0, filter: u64 = 0, custom: u64 = 0, custom_n: u32 = 0, filter_i: u32 = 1
+    file: u64 = 0, file_n: u32 = 0, title_out: u64 = 0, title_n: u32 = 0, folder: u64 = 0, title: u64 = 0, flags: u32 = 0
+    name_at: u16 = 0, ending_at: u16 = 0, ending: u64 = 0, data: u64 = 0, hook: u64 = 0, template: u64 = 0
+    reserved: u64 = 0, reserved2: u32 = 0, more: u32 = 0
+}
+
+/// Text in memory Windows can read as long as it likes; `free` afterwards.
+priv fn lasting(units: [u16]) -> u64 needs { Win } {
+    let at = Win.heap_alloc(Win.heap(), 0, units.len() * 2)
+    if at != 0 { let _ = Win.copy_units_out(at, units, units.len() * 2) }
+    at
+}
+
+priv fn free(at: u64) needs { Win } { if at != 0 { let _ = Win.heap_free(Win.heap(), 0, at) } }
+
+/// "Name", "*.one;*.two", … as the dialogs want them: each ended by a zero, the last by two.
+priv fn filters(list: [str]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for s in list { out.append_copy(wide(s)) }
+    out.push(0)
+    out
+}
+
+/// Asks where to save. Gives "" when the user thinks better of it.
+priv fn ask_save(owner: u64, name: str) -> str needs { Win } {
+    let room = std.Vec.filled(2048, 0u16)
+    let start = wide(name)
+    for i in 0..start.len() { room[i] = start[i] }
+    let file = lasting(room)
+    let filter = lasting(filters(["PNG image", "*.png", "JPEG image", "*.jpg;*.jpeg", "Bitmap", "*.bmp"]))
+    let title = lasting(wide("Save screenshot"))
+    let ending = lasting(wide("png"))
+    let pictures = known_folder(39)
+    let folder = lasting(wide(pictures))
+    // Explorer look, ask before overwriting, the folder has to exist, leave the working folder be.
+    let d = FileDialog { owner, filter, file, file_n: 2048, folder, title, ending, flags: 0x80000 | 0x2 | 0x800 | 0x8 }
+    let ok = Win.save_dialog(mut d) != 0
+    let _ = Win.copy_units_in(mut room, file, 4096)
+    let path = if ok { from_wide(room) } else { "" }
+    for at in [file, filter, title, ending, folder] { free(at) }
+    // A name with an ending of its own keeps it; any other gets the one of the format picked.
+    if path.len() == 0 { return path }
+    let low = std.text.ascii_lower_str(path)
+    for e in [".png", ".jpg", ".jpeg", ".bmp"] { if low.ends_with(e) { return path } }
+    "$path${match d.filter_i { 2 => ".jpg", 3 => ".bmp", _ => ".png" }}"
+}
+
+/// Asks for a picture. Gives "" when none was picked.
+priv fn ask_open(owner: u64) -> str needs { Win } {
+    let room = std.Vec.filled(2048, 0u16)
+    let file = lasting(room)
+    let filter = lasting(filters(["Images", "*.png;*.jpg;*.jpeg;*.bmp"]))
+    let title = lasting(wide("Open image"))
+    let d = FileDialog { owner, filter, file, file_n: 2048, title, flags: 0x80000 | 0x1000 | 0x8 | 0x4 }
+    let ok = Win.open_dialog(mut d) != 0
+    let _ = Win.copy_units_in(mut room, file, 4096)
+    for at in [file, filter, title] { free(at) }
+    if ok { from_wide(room) } else { "" }
+}
+
+/// One of Windows' own folders by its old number (39: Pictures), or "".
+priv fn known_folder(id: i32) -> str needs { Win } {
+    let room: [u16; 260] = [0u16; 260]
+    if Win.folder_path(0, id, 0, 0, mut room) < 0 { return "" }
+    from_wide(room)
+}
+
+/// "Widow 2026-12-28 153012.png", by the clock on the wall.
+priv fn file_name(t: LocalTime) -> str {
+    "Widow ${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}${two(t.minute)}${two(t.second)}.png"
+}
+
+priv fn two(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+@repr(C) @derive(Copy)
+pub struct LocalTime { year: u16 = 0, month: u16 = 0, weekday: u16 = 0, day: u16 = 0, hour: u16 = 0, minute: u16 = 0, second: u16 = 0, milli: u16 = 0 }
+
+test "file names and filters" {
+    assert file_name(LocalTime { year: 2026, month: 3, day: 9, hour: 7, minute: 5, second: 30 }) == "Widow 2026-03-09 070530.png"
+    let f = filters(["A", "*.b"])
+    assert f == [65, 0, 42, 46, 98, 0, 0]
+}

@@ -1,0 +1,628 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Painting by the pixel. A sheet is a picture that is shown pixel for pixel in a window; what is
+/// painted on it looks exactly the same in a file. It goes to the graphics card in strips, and
+/// only strips that changed go again.
+namespace bloodwidow
+
+@derive(Copy, Eq, Show)
+pub struct Dot { x: f32 = 0.0, y: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Span { x0: f32 = 0.0, y0: f32 = 0.0, x1: f32 = 0.0, y1: f32 = 0.0 }
+
+priv fn dot(x: f32, y: f32) -> Dot { Dot { x, y } }
+
+pub fn Dot.far(a: Dot, b: Dot) -> f32 { std.f32.hypot(a.x - b.x, a.y - b.y) }
+
+priv fn span(a: Dot, b: Dot) -> Span {
+    Span { x0: std.f32.min(a.x, b.x), y0: std.f32.min(a.y, b.y), x1: std.f32.max(a.x, b.x), y1: std.f32.max(a.y, b.y) }
+}
+
+pub fn Span.w(s: Span) -> f32 { s.x1 - s.x0 }
+
+pub fn Span.h(s: Span) -> f32 { s.y1 - s.y0 }
+
+pub fn Span.mid(s: Span) -> Dot { dot((s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0) }
+
+pub fn Span.grown(s: Span, d: f32) -> Span { Span { x0: s.x0 - d, y0: s.y0 - d, x1: s.x1 + d, y1: s.y1 + d } }
+
+pub fn Span.has(s: Span, p: Dot) -> bool { p.x >= s.x0 && p.x <= s.x1 && p.y >= s.y0 && p.y <= s.y1 }
+
+pub fn Span.around(s: Span, o: Span) -> Span {
+    Span { x0: std.f32.min(s.x0, o.x0), y0: std.f32.min(s.y0, o.y0), x1: std.f32.max(s.x1, o.x1), y1: std.f32.max(s.y1, o.y1) }
+}
+
+/// All pixels it touches.
+pub fn Span.pixels(s: Span) -> Area {
+    let x = std.f32.floor(s.x0).to_i32()
+    let y = std.f32.floor(s.y0).to_i32()
+    area(x, y, std.f32.ceil(s.x1).to_i32() - x, std.f32.ceil(s.y1).to_i32() - y)
+}
+
+/// Where a picture lies on a sheet: its corner at `x`, `y`, each of its pixels `z` wide.
+@derive(Copy, Eq)
+pub struct Lay { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 1.0 }
+
+pub fn Lay.put(l: Lay, p: Dot) -> Dot { dot(l.x + p.x * l.z, l.y + p.y * l.z) }
+
+pub fn Lay.back(l: Lay, p: Dot) -> Dot { dot((p.x - l.x) / l.z, (p.y - l.y) / l.z) }
+
+pub fn Lay.span(l: Lay, s: Span) -> Span { span(l.put(dot(s.x0, s.y0)), l.put(dot(s.x1, s.y1))) }
+
+// ---------------------------------------------------------------------------
+// The sheet
+// ---------------------------------------------------------------------------
+
+/// One strip: the columns with something in them, and those the graphics card has.
+@derive(Copy)
+pub struct Strip { from: i32 = 0, to: i32 = 0, stale: bool = false, sent_from: i32 = 0, sent_to: i32 = 0 }
+
+/// A strip as it is shown: its picture on the graphics card, and where that goes.
+@derive(Copy)
+pub struct Placed { pic: ui.ImageId, at: ui.Rect }
+
+pub struct Sheet {
+    w: u32 = 0
+    h: u32 = 0
+    px: Vec<u8> = []
+    strips: Vec<Strip> = []
+    /// How many the graphics card was given.
+    had: u32 = 0
+    /// For a layer that lies over a picture: the colour behind that.
+    behind: Option<Rgb> = .None
+}
+
+/// Rows in a strip: whole points at every usual display scale.
+priv const STRIP: u32 = 240
+
+/// Gives it this size. True when that is a new one: it is empty then.
+pub fn Sheet.shape(mut s: Sheet, w: u32, h: u32) -> bool {
+    if s.w == w && s.h == h { return false }
+    s.w = w
+    s.h = h
+    s.px = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    s.strips = std.Vec.filled(((h + STRIP - 1) / STRIP).to_u64(), Strip { stale: true })
+    true
+}
+
+pub fn Sheet.all(s: Sheet) -> Area { area(0, 0, s.w.to_i32(), s.h.to_i32()) }
+
+/// Something has been painted in here. (A picture on its way to a file has no strips.)
+pub fn Sheet.touch(mut s: Sheet, a: Area) {
+    if s.strips.len() == 0 { return }
+    let .Some(r) = a.overlap(s.all()) else { return }
+    for i in (r.y / STRIP.to_i32()).to_u64()..((r.b() - 1) / STRIP.to_i32() + 1).to_u64() {
+        let t = s.strips[i]
+        let none = t.to <= t.from
+        s.strips[i] = Strip { from: if none { r.x } else { std.num.min<i32>(t.from, r.x) }, to: if none { r.r() } else { std.num.max<i32>(t.to, r.r()) }, stale: true, ..t }
+    }
+}
+
+/// Takes away what is in here.
+pub fn Sheet.wipe(mut s: Sheet, a: Area) {
+    let .Some(r) = a.overlap(s.all()) else { return }
+    for y in r.y..r.b() { s.blank(y, r.x, r.r()) }
+    for i in (r.y / STRIP.to_i32()).to_u64()..((r.b() - 1) / STRIP.to_i32() + 1).to_u64() { s.strips[i].stale = true }
+}
+
+/// Takes away everything.
+pub fn Sheet.clean(mut s: Sheet) {
+    for i in 0..s.strips.len() {
+        let t = s.strips[i]
+        if t.to <= t.from { continue }
+        let y = (i * STRIP.to_u64()).to_i32()
+        for row in y..std.num.min<i32>(y + STRIP.to_i32(), s.h.to_i32()) { s.blank(row, t.from, t.to) }
+        s.strips[i] = Strip { from: 0, to: 0, stale: true, ..t }
+    }
+}
+
+pub fn Sheet.blank(mut s: Sheet, y: i32, x0: i32, x1: i32) {
+    let line = y.to_u64() * s.w.to_u64()
+    std.slice.fill(mut s.px[(line + x0.to_u64()) * 4..(line + x1.to_u64()) * 4], 0u8)
+}
+
+/// The strips that changed go to the graphics card, as far as there is something in them;
+/// `first` is the number of the first strip's place there. True when there were any.
+pub fn Sheet.send(mut s: Sheet, mut sh: ui.Window, first: u32) -> bool needs { ui.WindowHost } {
+    let some = false
+    let line = s.w.to_u64() * 4
+    for i in 0..s.strips.len() {
+        let t = s.strips[i]
+        if !t.stale { continue }
+        let .Some(slot) = ui.ExternalSlot.new(first + i.to_u32()) else { continue }
+        let y0 = i * STRIP.to_u64()
+        let tall = std.num.min<u64>(STRIP.to_u64(), s.h.to_u64() - y0)
+        let wide = std.num.max<i32>(t.to - t.from, 0).to_u64()
+        let ok = true
+        if wide == 0 {
+            if t.sent_to > t.sent_from { sh.clear_external(slot) }
+        } else if wide * 4 == line {
+            ok = sh.upload_external(slot, s.px[y0 * line..(y0 + tall) * line], wide, tall, .Bgra8)
+        } else {
+            let part = std.Vec.zeroed_u8(wide * tall * 4)
+            for y in 0..tall { part.copy_from_slice(y * wide * 4, s.px, (y0 + y) * line + t.from.to_u64() * 4, wide * 4) }
+            ok = sh.upload_external(slot, part, wide, tall, .Bgra8)
+        }
+        if ok {
+            s.strips[i] = Strip { stale: false, sent_from: t.from, sent_to: t.to, ..t }
+            some = true
+        }
+    }
+    for i in s.strips.len().to_u32()..s.had { if ui.ExternalSlot.new(first + i) is .Some(slot) { sh.clear_external(slot) } }
+    s.had = s.strips.len().to_u32()
+    some
+}
+
+/// Where its strips go when its corner is at `x`, `y` and a pixel is `px` large.
+pub fn Sheet.placed(s: Sheet, first: u32, x: f32, y: f32, px: f32) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    for i in 0..s.strips.len() {
+        let t = s.strips[i]
+        if t.sent_to <= t.sent_from { continue }
+        let y0 = (i * STRIP.to_u64()).to_u32()
+        let tall = std.num.min<u32>(STRIP, s.h - y0)
+        if ui.ExternalSlot.new(first + i.to_u32()) is .Some(slot) {
+            out.push(Placed { pic: ui.ImageId.external(slot), at: box(x + t.sent_from.to_f32() * px, y + y0.to_f32() * px, (t.sent_to - t.sent_from).to_f32() * px, tall.to_f32() * px) })
+        }
+    }
+    out
+}
+
+/// Puts strips into the open group.
+priv fn draw_placed<M>(mut v: ui.View<M>, list: [Placed]) {
+    for i in 0..list.len() {
+        let p = list[i]
+        v.stack_at("strip", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.at.x, top: p.at.y } }) { mut v => v.image("i", ui.Size { w: p.at.w, h: p.at.h }, p.pic) }
+    }
+}
+
+/// The colour of the picture at pixel `x`, `y` of the sheet it lies on.
+@overflow(wrap)
+priv fn seen(base: Pic, l: Lay, x: i32, y: i32) -> u32 {
+    let p = l.back(dot(x.to_f32() + 0.5, y.to_f32() + 0.5))
+    let right = base.w.to_i32() - 1
+    let low = base.h.to_i32() - 1
+    if l.z >= 2.0 {
+        let ix = std.num.clamp<i32>(std.f32.floor(p.x).to_i32(), 0, right)
+        let iy = std.num.clamp<i32>(std.f32.floor(p.y).to_i32(), 0, low)
+        return std.bytes.load_u32_le(base.px, (iy.to_u64() * base.w.to_u64() + ix.to_u64()) * 4)
+    }
+    if l.z <= 0.5 {
+        // From afar a pixel is the average of all that fall into it.
+        let n = std.num.max<i32>(std.f32.round(1.0 / l.z).to_i32(), 1)
+        let at = area(std.f32.floor(p.x).to_i32() - n / 2, std.f32.floor(p.y).to_i32() - n / 2, n, n)
+        return average_of(base, at.overlap(area(0, 0, right + 1, low + 1)) ?? Area { x: 0, y: 0, w: 1, h: 1 })
+    }
+    let fx = std.f32.clamp(p.x - 0.5, 0.0, right.to_f32())
+    let fy = std.f32.clamp(p.y - 0.5, 0.0, low.to_f32())
+    let x0 = fx.to_u32().to_u64()
+    let y0 = fy.to_u32().to_u64()
+    let x1 = std.num.min<u64>(x0 + 1, right.to_u64())
+    let y1 = std.num.min<u64>(y0 + 1, low.to_u64())
+    let tx = ((fx - x0.to_f32()) * 256.0 + 0.5).to_u32()
+    let ty = ((fy - y0.to_f32()) * 256.0 + 0.5).to_u32()
+    let wide = base.w.to_u64()
+    let out: u32 = 0
+    for c in 0u64..4u64 {
+        let top = base.px[(y0 * wide + x0) * 4 + c].to_u32() * (256 - tx) + base.px[(y0 * wide + x1) * 4 + c].to_u32() * tx
+        let bottom = base.px[(y1 * wide + x0) * 4 + c].to_u32() * (256 - tx) + base.px[(y1 * wide + x1) * 4 + c].to_u32() * tx
+        out |= ((top * (256 - ty) + bottom * ty + 32768) >> 16) << (c.to_u32() * 8)
+    }
+    out
+}
+
+/// A pixel without the see-through part: what shows through it is `behind`.
+@inline @overflow(wrap)
+priv fn solid(c: u32, behind: Rgb) -> u32 {
+    let a = c >> 24
+    if a == 255 { return c }
+    let r = 255 - a
+    let b0 = ((c & 255) * a + behind.b.to_u32() * r + 127) / 255
+    let b1 = ((c >> 8 & 255) * a + behind.g.to_u32() * r + 127) / 255
+    let b2 = ((c >> 16 & 255) * a + behind.r.to_u32() * r + 127) / 255
+    b0 | b1 << 8 | b2 << 16 | 0xFF000000
+}
+
+/// Puts what a layer lies over under the pixels of a mask. See-through ink then mixes with that
+/// here, just as it does in a file.
+@overflow(wrap)
+pub fn Sheet.under(mut s: Sheet, m: Mask, base: Pic, l: Lay, behind: Rgb) {
+    let wide = s.w.to_u64()
+    for row in 0..m.at.h.to_u64() {
+        let y = m.at.y + row.to_i32()
+        for x in m.from[row]..m.to[row] {
+            if m.a[row * m.at.w.to_u64() + x.to_u64()] == 0 { continue }
+            let i = (y.to_u64() * wide + (m.at.x + x).to_u64()) * 4
+            let had = s.px[i + 3].to_u32()
+            if had == 255 { continue }
+            let c = solid(seen(base, l, m.at.x + x, y), behind)
+            let r = 255 - had
+            s.px[i] = ((s.px[i].to_u32() * had + (c & 255) * r + 127) / 255).to_u8()
+            s.px[i + 1] = ((s.px[i + 1].to_u32() * had + (c >> 8 & 255) * r + 127) / 255).to_u8()
+            s.px[i + 2] = ((s.px[i + 2].to_u32() * had + (c >> 16 & 255) * r + 127) / 255).to_u8()
+            s.px[i + 3] = 255
+        }
+    }
+}
+
+/// Fills the sheet with the part of the picture that is on it, every pixel of it a clean square.
+@overflow(wrap)
+pub fn Sheet.enlarge(mut s: Sheet, base: Pic, l: Lay) {
+    s.clean()
+    let .Some(r) = l.span(Span { x1: base.w.to_f32(), y1: base.h.to_f32() }).pixels().overlap(s.all()) else { return }
+    let xs: Vec<u64> = []
+    for x in r.x..r.r() { xs.push(std.num.clamp<i32>(std.f32.floor((x.to_f32() + 0.5 - l.x) / l.z).to_i32(), 0, base.w.to_i32() - 1).to_u64() * 4) }
+    let line = s.w.to_u64() * 4
+    let wide = r.w.to_u64() * 4
+    let last: i32 = -1
+    for y in r.y..r.b() {
+        let from = std.num.clamp<i32>(std.f32.floor((y.to_f32() + 0.5 - l.y) / l.z).to_i32(), 0, base.h.to_i32() - 1)
+        let to = y.to_u64() * line + r.x.to_u64() * 4
+        if from == last {
+            // The same row again.
+            std.slice.copy_within(mut s.px, to, to - line, wide)
+            continue
+        }
+        last = from
+        let row = base.px[from.to_u64() * base.w.to_u64() * 4..(from.to_u64() + 1) * base.w.to_u64() * 4]
+        let i = to
+        for x in xs {
+            std.bytes.store_u32_le_slice(mut s.px, i, std.bytes.load_u32_le(row, x))
+            i += 4
+        }
+    }
+    s.touch(r)
+}
+
+/// Lays a colour over the pixels of a mask, `strength` of 255 strong where they are covered.
+@overflow(wrap)
+pub fn Sheet.ink(mut s: Sheet, m: Mask, c: Rgb, strength: u32) {
+    let wide = s.w.to_u64()
+    for row in 0..m.at.h.to_u64() {
+        let x0 = m.from[row]
+        let x1 = m.to[row]
+        if x1 <= x0 { continue }
+        let i = ((m.at.y.to_u64() + row) * wide + m.at.x.to_u64() + x0.to_u64()) * 4
+        let q = row * m.at.w.to_u64() + x0.to_u64()
+        for _ in x0..x1 {
+            let a = (m.a[q].to_u32() * strength + 127) / 255
+            q += 1
+            if a > 0 { lay(mut s.px, i, c, a) }
+            i += 4
+        }
+    }
+}
+
+/// One pixel: `c` over what is there, `a` of 255 strong.
+@inline @overflow(wrap)
+priv fn lay(mut px: [u8], i: u64, c: Rgb, a: u32) {
+    let had = px[i + 3].to_u32()
+    if had == 255 {
+        let r = 255 - a
+        px[i] = ((px[i].to_u32() * r + c.b.to_u32() * a + 127) / 255).to_u8()
+        px[i + 1] = ((px[i + 1].to_u32() * r + c.g.to_u32() * a + 127) / 255).to_u8()
+        px[i + 2] = ((px[i + 2].to_u32() * r + c.r.to_u32() * a + 127) / 255).to_u8()
+        return
+    }
+    // See-through below: what shows of it counts by how solid it is.
+    let below = had * (255 - a) / 255
+    let sum = a + below
+    if sum == 0 { return }
+    px[i] = ((px[i].to_u32() * below + c.b.to_u32() * a + sum / 2) / sum).to_u8()
+    px[i + 1] = ((px[i + 1].to_u32() * below + c.g.to_u32() * a + sum / 2) / sum).to_u8()
+    px[i + 2] = ((px[i + 2].to_u32() * below + c.r.to_u32() * a + sum / 2) / sum).to_u8()
+    px[i + 3] = sum.to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Masks
+// ---------------------------------------------------------------------------
+
+/// How much of each pixel in `at` something covers. Pieces of one mark overlap without showing:
+/// the larger cover counts.
+pub struct Mask {
+    at: Area
+    a: Vec<u8>
+    /// The stretch of each row with anything in it.
+    from: Vec<i32>
+    to: Vec<i32>
+}
+
+pub fn Mask.over(at: Area) -> Mask {
+    let w = std.num.max<i32>(at.w, 0)
+    let h = std.num.max<i32>(at.h, 0).to_u64()
+    Mask { at: area(at.x, at.y, w, h.to_i32()), a: std.Vec.zeroed_u8(w.to_u64() * h), from: std.Vec.filled(h, w), to: std.Vec.filled(h, 0i32) }
+}
+
+/// The cover of the pixel at `x`, `y`.
+pub fn Mask.look(m: Mask, x: i32, y: i32) -> u8 { m.a[(y - m.at.y).to_u64() * m.at.w.to_u64() + (x - m.at.x).to_u64()] }
+
+/// The columns from `lo` to `hi` that are in the mask, noted for row `y`.
+@inline
+pub fn Mask.columns(mut m: Mask, y: i32, lo: f32, hi: f32) -> (i32, i32) {
+    let x0 = std.num.max<i32>(std.f32.floor(lo).to_i32(), m.at.x) - m.at.x
+    let x1 = std.num.min<i32>(std.f32.ceil(hi).to_i32(), m.at.r()) - m.at.x
+    if x1 > x0 {
+        let row = (y - m.at.y).to_u64()
+        m.from[row] = std.num.min<i32>(m.from[row], x0)
+        m.to[row] = std.num.max<i32>(m.to[row], x1)
+    }
+    (x0, x1)
+}
+
+@inline
+pub fn Mask.rows(m: Mask, lo: f32, hi: f32) -> (i32, i32) {
+    (std.num.max<i32>(std.f32.floor(lo).to_i32(), m.at.y), std.num.min<i32>(std.f32.ceil(hi).to_i32(), m.at.b()))
+}
+
+@inline @overflow(wrap)
+priv fn cover(mut a: [u8], i: u64, c: f32) {
+    if c <= 0.0 { return }
+    let v = if c >= 1.0 { 255u8 } else { (c * 255.0 + 0.5).to_u8() }
+    if v > a[i] { a[i] = v }
+}
+
+/// A straight stroke `r` to each side. Round at the ends, or flat and that much longer than its
+/// points when `flat` is given.
+@overflow(wrap)
+pub fn Mask.stroke(mut m: Mask, a: Dot, b: Dot, r: f32, flat: Option<(f32, f32)>) {
+    let reach = r + 1.0 + match flat { .Some(f) => std.f32.max(f.0, f.1) + r * 0.5, .None => 0.0f32 }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.hypot(dx, dy)
+    let ux: f32 = if len > 0.0 { dx / len } else { 1.0 }
+    let uy: f32 = if len > 0.0 { dy / len } else { 0.0 }
+    let rows = m.rows(std.f32.min(a.y, b.y) - reach, std.f32.max(a.y, b.y) + reach)
+    for y in rows.0..rows.1 {
+        let cy = y.to_f32() + 0.5 - a.y
+        let lo = std.f32.min(a.x, b.x) - reach
+        let hi = std.f32.max(a.x, b.x) + reach
+        if uy > 0.001 || uy < -0.001 {
+            let mid = a.x + cy * ux / uy
+            let half = std.f32.abs(reach / uy)
+            lo = std.f32.max(lo, mid - half)
+            hi = std.f32.min(hi, mid + half)
+        }
+        let c = m.columns(y, lo, hi)
+        let i = (y - m.at.y).to_u64() * m.at.w.to_u64() + c.0.to_u64()
+        for x in c.0..c.1 {
+            let cx = (x + m.at.x).to_f32() + 0.5 - a.x
+            let along = cx * ux + cy * uy
+            let off = std.f32.abs(cx * uy - cy * ux)
+            if flat is .Some(f) {
+                cover(mut m.a, i, std.f32.min(std.f32.min(r - off, along + f.0), len + f.1 - along) + 0.5)
+            } else {
+                let past = std.f32.max(std.f32.max(-along, along - len), 0.0)
+                cover(mut m.a, i, r + 0.5 - (if past > 0.0 { std.f32.hypot(past, off) } else { off }))
+            }
+            i += 1
+        }
+    }
+}
+
+/// An upright rectangle, to fractions of a pixel.
+@overflow(wrap)
+pub fn Mask.block(mut m: Mask, s: Span) {
+    let rows = m.rows(s.y0, s.y1)
+    for y in rows.0..rows.1 {
+        let tall = std.f32.min(y.to_f32() + 1.0, s.y1) - std.f32.max(y.to_f32(), s.y0)
+        let c = m.columns(y, s.x0, s.x1)
+        let i = (y - m.at.y).to_u64() * m.at.w.to_u64() + c.0.to_u64()
+        for x in c.0..c.1 {
+            let cx = (x + m.at.x).to_f32()
+            cover(mut m.a, i, tall * (std.f32.min(cx + 1.0, s.x1) - std.f32.max(cx, s.x0)))
+            i += 1
+        }
+    }
+}
+
+/// A filled ellipse that fits `s`.
+@overflow(wrap)
+pub fn Mask.oval(mut m: Mask, s: Span) {
+    let rx = std.f32.max(s.w() / 2.0, 0.5)
+    let ry = std.f32.max(s.h() / 2.0, 0.5)
+    let mid = s.mid()
+    let rows = m.rows(mid.y - ry - 1.0, mid.y + ry + 1.0)
+    for y in rows.0..rows.1 {
+        let dy = (y.to_f32() + 0.5 - mid.y) / ry
+        let c = m.columns(y, mid.x - rx - 1.0, mid.x + rx + 1.0)
+        let i = (y - m.at.y).to_u64() * m.at.w.to_u64() + c.0.to_u64()
+        for x in c.0..c.1 {
+            let dx = ((x + m.at.x).to_f32() + 0.5 - mid.x) / rx
+            let k = std.f32.sqrt(dx * dx + dy * dy)
+            // How steep that is just here turns it into a distance in pixels.
+            let g = std.f32.sqrt(dx * dx / (rx * rx) + dy * dy / (ry * ry))
+            cover(mut m.a, i, if g > 0.0 { 0.5 - k * (k - 1.0) / g } else { 1.0 })
+            i += 1
+        }
+    }
+}
+
+/// The outline of an ellipse, `r` to each side of it.
+pub fn Mask.ring(mut m: Mask, s: Span, r: f32) {
+    let rx = s.w() / 2.0
+    let ry = s.h() / 2.0
+    let mid = s.mid()
+    let n = std.num.clamp<u32>(std.f32.ceil(TAU * std.f32.max(rx, ry) / 4.0).to_u32(), 32, 720)
+    let last = dot(mid.x + rx, mid.y)
+    for i in 1u32..n + 1 {
+        let t = TAU * i.to_f32() / n.to_f32()
+        let q = std.f32.sin_cos(t)
+        let p = dot(mid.x + rx * q.1, mid.y + ry * q.0)
+        m.stroke(last, p, r, .None)
+        last = p
+    }
+}
+
+/// A filled triangle.
+@overflow(wrap)
+pub fn Mask.wedge(mut m: Mask, p: Dot, q: Dot, s: Dot) {
+    // Seen the same way around whatever the order.
+    let way: f32 = if (q.x - p.x) * (s.y - p.y) - (q.y - p.y) * (s.x - p.x) < 0.0 { -1.0 } else { 1.0 }
+    let edges = [(p, q), (q, s), (s, p)]
+    let all = span(p, q).around(span(s, s))
+    let rows = m.rows(all.y0 - 1.0, all.y1 + 1.0)
+    for y in rows.0..rows.1 {
+        let c = m.columns(y, all.x0 - 1.0, all.x1 + 1.0)
+        let i = (y - m.at.y).to_u64() * m.at.w.to_u64() + c.0.to_u64()
+        for x in c.0..c.1 {
+            let cx = (x + m.at.x).to_f32() + 0.5
+            let cy = y.to_f32() + 0.5
+            let least: f32 = 1.0
+            for e in edges {
+                let ex = e.1.x - e.0.x
+                let ey = e.1.y - e.0.y
+                let len = std.f32.max(std.f32.hypot(ex, ey), 0.0001)
+                least = std.f32.min(least, way * (ex * (cy - e.0.y) - ey * (cx - e.0.x)) / len + 0.5)
+            }
+            cover(mut m.a, i, least)
+            i += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// The height of a line of JetBrains Mono, in ems, and how far down the letters stand in it.
+priv const LINE_EM: f32 = 1.32
+priv const STAND_EM: f32 = 1.02
+
+/// Text is set in JetBrains Mono Bold by Windows, larger than needed, and then averaged: that way
+/// it comes out the same at every zoom, and letters the font lacks come from another one.
+priv fn type_font(px: i32) -> u64 needs { Win } { Win.font(-px, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0x31, wide("JetBrains Mono")) }
+
+/// How wide the widest line of `text` is, in ems.
+priv fn text_em(text: str) -> f32 needs { Win } {
+    let dc = Win.create_dc(0)
+    let font = type_font(200)
+    let old = Win.select(dc, font)
+    let most: i32 = 0
+    for line in std.text.split(text, "\n") {
+        let units = std.utf16.utf8_to_utf16(line)
+        let z = Point {}
+        let _ = Win.text_size(dc, units, units.len().to_i32(), mut z)
+        most = std.num.max<i32>(most, z.x)
+    }
+    let _ = Win.select(dc, old)
+    let _ = Win.delete_object(font)
+    let _ = Win.delete_dc(dc)
+    most.to_f32() / 200.0
+}
+
+/// Writes `text` with its top left corner at `x`, `y`, `size` high.
+pub fn Mask.write(mut m: Mask, text: str, x: f32, y: f32, size: f32) needs { Win } {
+    let k: i32 = if size <= 48.0 { 4 } else if size <= 160.0 { 2 } else { 1 }
+    let kf = k.to_f32()
+    let dc = Win.create_dc(0)
+    let font = type_font(std.num.max<i32>(std.f32.round(size * kf).to_i32(), 1))
+    let old_font = Win.select(dc, font)
+    let row: i32 = 0
+    for line in std.text.split(text, "\n") {
+        let top = y + row.to_f32() * size * LINE_EM
+        row += 1
+        let units = std.utf16.utf8_to_utf16(line)
+        if units.len() == 0 { continue }
+        let z = Point {}
+        let _ = Win.text_size(dc, units, units.len().to_i32(), mut z)
+        // Slanted and wide letters reach a little over their place.
+        let room = Span { x0: x - size * 0.2, y0: top - size * 0.2, x1: x + z.x.to_f32() / kf + size * 0.2, y1: top + size * (LINE_EM + 0.2) }
+        let .Some(part) = room.pixels().overlap(m.at) else { continue }
+        let bits: u64 = 0
+        let w = part.w * k
+        let bmp = Win.dib_section(dc, BmpHeader { width: w, height: -(part.h * k) }, 0, mut bits, 0, 0)
+        if bmp == 0 { continue }
+        let old = Win.select(dc, bmp)
+        let _ = Win.text_colour(dc, 0xFFFFFF)
+        let _ = Win.back_mode(dc, 1)
+        // By the line they stand on: every font has its own idea of what is above.
+        let _ = Win.text_align(dc, 24)
+        let _ = Win.text_out(dc, std.f32.round((x - part.x.to_f32()) * kf).to_i32(), std.f32.round((top + size * STAND_EM - part.y.to_f32()) * kf).to_i32(), units, units.len().to_i32())
+        let _ = Win.gdi_flush()
+        let bytes = w.to_u64() * (part.h * k).to_u64() * 4
+        let got = std.Vec.zeroed_u8(bytes)
+        let _ = Win.memcpy_in(mut got, bits, bytes)
+        let _ = Win.select(dc, old)
+        let _ = Win.delete_object(bmp)
+        m.average(got, part, k)
+    }
+    let _ = Win.select(dc, old_font)
+    let _ = Win.delete_object(font)
+    let _ = Win.delete_dc(dc)
+}
+
+/// Takes in a picture of white on black that is `k` times as large as `part`.
+@overflow(wrap)
+pub fn Mask.average(mut m: Mask, got: [u8], part: Area, k: i32) {
+    let n = k.to_u64()
+    let line = part.w.to_u64() * n * 4
+    for y in 0..part.h.to_u64() {
+        let c = m.columns(part.y + y.to_i32(), part.x.to_f32(), part.r().to_f32())
+        let i = ((part.y - m.at.y).to_u64() + y) * m.at.w.to_u64() + c.0.to_u64()
+        for x in 0..part.w.to_u64() {
+            let sum: u32 = 0
+            for yy in 0..n { for xx in 0..n { sum += got[(y * n + yy) * line + (x * n + xx) * 4 + 1].to_u32() } }
+            let v = (sum / (n * n).to_u32()).to_u8()
+            if v > m.a[i] { m.a[i] = v }
+            i += 1
+        }
+    }
+}
+
+test "masks cover what they should" {
+    let m = Mask.over(area(0, 0, 40, 40))
+    m.block(Span { x0: 10.0, y0: 10.0, x1: 20.5, y1: 20.0 })
+    assert m.look(10, 10) == 255 && m.look(19, 19) == 255 && m.look(20, 15) == 128 && m.look(21, 15) == 0 && m.look(9, 15) == 0
+    let r = Mask.over(area(5, 5, 30, 30))
+    r.stroke(dot(10.0, 20.0), dot(30.0, 20.0), 2.0, .None)
+    assert r.look(15, 19) == 255 && r.look(15, 20) == 255 && r.look(15, 17) == 0 && r.look(15, 23) == 0 && r.look(8, 20) > 0 && r.look(6, 20) == 0
+    let o = Mask.over(area(0, 0, 40, 40))
+    o.oval(Span { x0: 5.0, y0: 10.0, x1: 35.0, y1: 30.0 })
+    assert o.look(20, 20) == 255 && o.look(6, 11) == 0 && o.look(20, 11) == 255 && o.look(20, 8) == 0 && o.look(33, 20) == 255
+    let t = Mask.over(area(0, 0, 40, 40))
+    t.wedge(dot(5.0, 5.0), dot(35.0, 5.0), dot(5.0, 35.0))
+    assert t.look(8, 8) == 255 && t.look(30, 30) == 0 && t.look(20, 19) > 100 && t.look(20, 19) < 156
+}
+
+test "a layer knows what is on it" {
+    let s = Sheet { behind: .Some(rgb(9, 9, 9)) }
+    assert s.shape(300, 500) && !s.shape(300, 500) && s.strips.len() == 3
+    s.touch(area(10, 230, 40, 20))
+    s.touch(area(100, 235, 500, 2))
+    assert s.strips[0].from == 10 && s.strips[0].to == 300 && s.strips[1].from == 10 && s.strips[1].to == 50 && s.strips[2].to == 0
+    // Enlarged three times: each pixel of the picture is a square of nine.
+    let p = sample_pic(40, 30)
+    let l = Lay { x: -31.0, y: 6.0, z: 3.0 }
+    s.enlarge(p, l)
+    let same = true
+    for y in 6u64..96u64 { for x in 0u64..89u64 { if std.bytes.load_u32_le(s.px, (y * 300 + x) * 4) != std.bytes.load_u32_le(p.px, ((y - 6) / 3 * 40 + (x + 31) / 3) * 4) { same = false } } }
+    assert same && s.px[(96 * 300) * 4 + 3] == 0 && s.px[(50 * 300 + 89) * 4 + 3] == 0 && s.strips[0].to == 89 && s.strips[1].to == 0
+    // Ink on a layer mixes with what lies below it, as on the picture itself.
+    let one = Lay { x: 20.0, y: 10.0 }
+    s.clean()
+    let m = Mask.over(area(25, 15, 10, 10))
+    m.block(Span { x0: 25.0, y0: 15.0, x1: 35.0, y1: 25.0 })
+    s.under(m, p, one, rgb(9, 9, 9))
+    s.ink(m, rgb(250, 204, 21), 96)
+    let q = Sheet { w: p.w, h: p.h, px: p.px.clone() }
+    let n = Mask.over(area(5, 5, 10, 10))
+    n.block(Span { x0: 5.0, y0: 5.0, x1: 15.0, y1: 15.0 })
+    q.ink(n, rgb(250, 204, 21), 96)
+    assert std.bytes.load_u32_le(s.px, (18 * 300 + 30) * 4) == std.bytes.load_u32_le(q.px, (8 * 40 + 10) * 4) && s.px[(18 * 300 + 36) * 4 + 3] == 0
+}
+
+test "ink goes over what is there" {
+    let s = Sheet {}
+    let _ = s.shape(4, 1)
+    for i in 0u64..4u64 { s.px[i * 4 + 3] = 255 }
+    s.px[7] = 0
+    let m = Mask.over(area(0, 0, 4, 1))
+    m.block(Span { x0: 0.0, y0: 0.0, x1: 2.5, y1: 1.0 })
+    s.ink(m, rgb(200, 100, 50), 255)
+    assert s.px[0] == 50 && s.px[1] == 100 && s.px[2] == 200 && s.px[3] == 255
+    // On nothing it keeps its own colour.
+    assert s.px[4] == 50 && s.px[6] == 200 && s.px[7] == 255
+    assert s.px[10] == 100 && s.px[11] == 255 && s.px[14] == 0
+}

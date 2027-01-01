@@ -1,0 +1,104 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The magnifier's picture: 15 by 15 pixels around the pointer, cut round, with a grid between
+/// them and a square around the one in the middle.
+namespace bloodwidow
+
+priv const LENS_CELLS: i32 = 15
+
+pub struct Lens {
+    /// Pixels of the screen for one magnified pixel.
+    cell: i32 = 0
+    square: bool = false
+    side: i32 = 0
+    /// How much of each of its pixels lies inside the circle, worked out once.
+    cover: Vec<u8> = []
+    px: Vec<u8> = []
+}
+
+/// Makes room for a magnifier with cells of this size.
+pub fn Lens.shape(mut l: Lens, cell: i32, square: bool) {
+    if l.cell == cell && l.square == square { return }
+    let side = LENS_CELLS * cell
+    let n = side.to_u64() * side.to_u64()
+    l = Lens { cell, square, side, cover: std.Vec.zeroed_u8(n), px: std.Vec.zeroed_u8(n * 4) }
+    let r = side.to_f32() / 2.0
+    for y in 0..side {
+        for x in 0..side {
+            let d = std.f32.hypot(x.to_f32() + 0.5 - r, y.to_f32() + 0.5 - r)
+            let c: f32 = if square { 1.0 } else { std.f32.clamp(r - d + 0.5, 0.0, 1.0) }
+            l.cover[y.to_u64() * side.to_u64() + x.to_u64()] = (c * 255.0 + 0.5).to_u8()
+        }
+    }
+}
+
+/// Fills it with `cells` (row by row), the ring in the middle in `ring`.
+@overflow(wrap)
+pub fn Lens.paint(mut l: Lens, cells: [Rgb], ring: Rgb) {
+    let side = l.side
+    let cell = l.cell
+    // The ring runs along the cell's edge, with a black line inside it so it shows on anything.
+    let w = std.num.max<i32>((cell + 3) / 6, 2)
+    let lo = (LENS_CELLS / 2) * cell
+    let hi = lo + cell
+    let y: i32 = 0
+    while y < side {
+        let cy = y / cell
+        let grid_y = y % cell == 0
+        let x: i32 = 0
+        while x < side {
+            let at = y.to_u64() * side.to_u64() + x.to_u64()
+            let c = cells[(cy * LENS_CELLS + x / cell).to_u64()]
+            // How far outside (positive) or inside (negative) the middle cell this pixel is.
+            let out = std.num.max<i32>(std.num.max<i32>(lo - x, x - hi + 1), std.num.max<i32>(lo - y, y - hi + 1))
+            if out <= w / 2 && out > w / 2 - w {
+                c = ring
+            } else if out == w / 2 - w {
+                c = BLACK
+            } else if grid_y || x % cell == 0 {
+                c = rgb((c.r.to_u32() * 217 / 255).to_u8(), (c.g.to_u32() * 217 / 255).to_u8(), (c.b.to_u32() * 217 / 255).to_u8())
+            }
+            l.px[at * 4] = c.r
+            l.px[at * 4 + 1] = c.g
+            l.px[at * 4 + 2] = c.b
+            l.px[at * 4 + 3] = l.cover[at]
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// The colours around `p`, row by row; black where there is no display. False while the frozen
+/// picture can't be read yet, or when `p` is on no display.
+pub fn Freezer.around(mut f: Freezer, p: Spot, mut cells: [Rgb]) -> bool needs { Sys } {
+    let any = false
+    for i in 0..cells.len() { cells[i] = BLACK }
+    let half = LENS_CELLS / 2
+    let want = area(p.x - half, p.y - half, LENS_CELLS, LENS_CELLS)
+    for i in 0..f.screens.len() {
+        let .Some(o) = f.screens[i].rect.overlap(want) else { continue }
+        if !(f.screens[i].copying is .Here) { continue }
+        f.screens[i].ready_table()
+        let r = f.screens[i].rect
+        for y in o.y..o.b() {
+            for x in o.x..o.r() {
+                cells[((y - want.y) * LENS_CELLS + x - want.x).to_u64()] = f.screens[i].read(x - r.x, y - r.y)
+            }
+        }
+        if r.has(p) { any = true }
+    }
+    any
+}
+
+test "the magnifier is round, with its ring around the middle pixel" {
+    let l = Lens {}
+    l.shape(9, false)
+    let cells = [rgb(255, 255, 255); 225]
+    cells[7 * 15 + 7] = rgb(10, 20, 30)
+    l.paint(cells, RED)
+    let at = Pic { w: 135, h: 135, px: swapped(l.px) }
+    assert l.px[3] == 0 && l.px[(67 * 135 + 67) * 4 + 3] == 255
+    assert at.at(67, 67) == rgb(10, 20, 30)
+    assert at.at(62, 67) == RED && at.at(63, 67) == RED && at.at(72, 67) == RED && at.at(67, 62) == RED && at.at(67, 72) == RED
+    assert at.at(64, 67) == BLACK && at.at(70, 67) == BLACK && at.at(40, 40) == WHITE && at.at(36, 40) == rgb(217, 217, 217)
+}

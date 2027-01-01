@@ -1,0 +1,366 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// Where everything on the main page goes: the map of displays, the main actions under it, and
+/// this session's captures under or beside them.
+namespace bloodwidow
+
+/// The page as it is in the default window; a bigger window scales it up to fill.
+priv const DESIGN_W: f32 = 1096.0
+priv const DESIGN_H: f32 = 711.0
+priv const MOST_SCALE: f32 = 1.6
+/// Settings: the panel's width and the space around it in the default window, and the window width
+/// under which it lies over the page instead of beside it.
+priv const PANEL_W: f32 = 404.0
+priv const PANEL_GAP: f32 = 12.0
+priv const PANEL_BESIDE: f32 = 920.0
+/// The corner radius of a display on the map, and half the gap between two.
+priv const DISPLAY_R: f32 = 10.0
+priv const DISPLAY_GAP: f32 = 3.0
+
+/// How much larger than in the default window everything is on a page of this size, settings
+/// included. In steps, so that resizing the window does not draw every letter again for each size.
+priv fn page_scale(w: f32, h: f32) -> f32 {
+    let k = std.f32.clamp(std.f32.min(w / DESIGN_W, h / DESIGN_H), 1.0, MOST_SCALE)
+    std.f32.floor(k * 32.0) / 32.0
+}
+
+/// Desktop pixels to points on the map and back.
+@derive(Copy)
+pub struct Map { x: f32 = 0.0, y: f32 = 0.0, scale: f32 = 1.0, bounds: Area = Area {} }
+
+/// The displays as large as fits in `w` by `h`, their middle at `mid`, from `top` down. Their outer
+/// edges are what is measured, without the gap that is around each.
+pub fn Map.new(bounds: Area, w: f32, h: f32, mid: f32, top: f32) -> Map {
+    let g = DISPLAY_GAP * 2.0
+    let scale = std.f32.min((w + g) / bounds.w.to_f32(), (h + g) / bounds.h.to_f32())
+    Map { x: mid - bounds.w.to_f32() * scale / 2.0, y: top - DISPLAY_GAP, scale, bounds }
+}
+
+pub fn Map.rect(m: Map, a: Area) -> ui.Rect {
+    box(m.x + (a.x - m.bounds.x).to_f32() * m.scale, m.y + (a.y - m.bounds.y).to_f32() * m.scale, a.w.to_f32() * m.scale, a.h.to_f32() * m.scale)
+}
+
+/// A display, with a little room between it and the next.
+pub fn Map.display(m: Map, a: Area) -> ui.Rect { grown(m.rect(a), -DISPLAY_GAP) }
+
+/// Everything on it, from outer edge to outer edge.
+pub fn Map.all(m: Map) -> ui.Rect { m.display(m.bounds) }
+
+pub fn Map.desktop(m: Map, x: f32, y: f32) -> Spot {
+    m.bounds.nearest(spot(m.bounds.x + std.f32.floor((x - m.x) / m.scale).to_i32(), m.bounds.y + std.f32.floor((y - m.y) / m.scale).to_i32()))
+}
+
+/// How the captures are arranged.
+@derive(Copy, Eq)
+pub struct Order {
+    /// They are beside the map instead of under it.
+    beside: bool = false
+    /// How much of the width they get there.
+    share: f32 = 0.0
+    /// Which of them end a row: one bit each.
+    breaks: u32 = 0
+    tallest: f32 = 0.0
+}
+
+pub struct Plan {
+    /// The size of everything next to the default window.
+    k: f32 = 1.0
+    map: Map = Map {}
+    actions: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// The line above the captures, and each of them.
+    head: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    tiles: Vec<ui.Rect> = []
+    order: Order = Order {}
+}
+
+/// The spaces of the page: around it, between its parts, and the heights of the lines of controls
+/// and text.
+@derive(Copy)
+priv struct Space { side: f32, top: f32, bottom: f32, row: f32, head: f32, above_row: f32, below_row: f32, tiles: f32 }
+
+priv fn space_of(area: ui.Rect, k: f32) -> Space {
+    let side = (20.0 + std.f32.clamp((area.w - 680.0) / 220.0, 0.0, 1.0) * 8.0) * k
+    Space { side, top: 10.0 * k, bottom: 26.0 * k, row: 40.0 * k, head: 28.0 * k, above_row: 20.0 * k, below_row: 26.0 * k, tiles: 10.0 * k }
+}
+
+/// `whole` is the page, `now` what settings leave of it at the moment, `end` what they leave once
+/// they have stopped moving. The arrangement is the one for the whole of it, so that opening
+/// settings moves things and does not shuffle them.
+pub fn Plan.new(whole: ui.Rect, now: ui.Rect, end: ui.Rect, bounds: Area, shapes: [f32]) -> Plan {
+    let k = page_scale(whole.w, whole.h)
+    let plan = arrange(whole, k, bounds, shapes)
+    if now == whole { return plan }
+    let order = plan.order
+    if order.beside && !aside(end, k, bounds, shapes, .Some(order)).roomy() { order = stacked(end, k, bounds, shapes, .None).order }
+    if order.beside { aside(now, k, bounds, shapes, .Some(order)) } else { stacked(now, k, bounds, shapes, .Some(order)) }
+}
+
+/// How much there is to see. The captures are small next to the map, so making them larger is
+/// worth more than making the map larger.
+priv fn Plan.worth(p: Plan) -> f32 {
+    let all = p.map.all()
+    let sum = all.w * all.h
+    for t in p.tiles { sum += 1.6 * t.w * t.h }
+    sum
+}
+
+/// Whether the line of actions fits under the map, with captures beside both.
+priv fn Plan.roomy(p: Plan) -> bool { p.actions.w >= 520.0 * p.k }
+
+/// Captures belong under the map. In a window much wider than the displays that would leave both
+/// sides empty; there they go beside it, and everything gets larger.
+priv fn arrange(area: ui.Rect, k: f32, bounds: Area, shapes: [f32]) -> Plan {
+    let under = stacked(area, k, bounds, shapes, .None)
+    if shapes.len() == 0 { return under }
+    let side = aside(area, k, bounds, shapes, .None)
+    if side.roomy() && side.worth() > under.worth() * 1.15 { side } else { under }
+}
+
+/// The map as large as it fits with the captures under it, all of one width. Height that is left
+/// over goes to the captures, then around everything.
+priv fn stacked(area: ui.Rect, k: f32, bounds: Area, shapes: [f32], keep: Option<Order>) -> Plan {
+    let s = space_of(area, k)
+    let w = area.w - 2.0 * s.side
+    let lines = s.top + s.above_row + s.row + s.below_row + s.head + s.bottom
+    // The column is as wide as the map, the map as high as the captures leave room for, and the
+    // captures as high as fills the column: a few rounds settle it.
+    let col = w
+    let strip: f32 = 0.0
+    let size = box(0.0, 0.0, 0.0, 0.0)
+    for _ in 0..8 {
+        strip = if shapes.len() == 0 { 0.0 } else { std.f32.min(across(shapes, col, s.tiles), 112.0 * k) }
+        size = Map.new(bounds, w, std.f32.max(area.h - lines - strip, 90.0), 0.0, 0.0).all()
+        col = std.f32.max(size.w, std.f32.min(w, 600.0 * k))
+    }
+    let spare = std.f32.max(area.h - lines - size.h - strip, 0.0)
+    let room = strip + spare * 0.8
+    // One row stays in the background of the map, unless there is a lot of height to fill.
+    let most = std.f32.min(240.0 * k, size.h * 0.9)
+    let one = std.f32.min(std.f32.max(room * 0.8, 128.0 * k), most)
+    let r = match keep {
+        .Some(o) => rows_of(shapes, col, s.tiles, room, std.f32.min(o.tallest, most), std.f32.min(o.tallest, most), .Some(o.breaks))
+        .None => rows_of(shapes, col, s.tiles, room, one, most, .None)
+    }
+    spare = std.f32.max(spare - (r.h - strip), 0.0)
+
+    let left = area.x + area.w / 2.0 - col / 2.0
+    let map = Map.new(bounds, size.w, size.h, area.x + area.w / 2.0, area.y + s.top + spare * 0.38)
+    let actions = box(left, below(map.all()) + s.above_row + spare * 0.06, col, s.row)
+    let head = box(left, below(actions) + s.below_row + (if shapes.len() == 0 { 0.0 } else { spare * 0.1 }), col, s.head)
+    r.plan(k, map, actions, head, .None)
+}
+
+/// The map and the main action on the left, the captures down the right.
+priv fn aside(area: ui.Rect, k: f32, bounds: Area, shapes: [f32], keep: Option<Order>) -> Plan {
+    let w = area.w - 2.0 * space_of(area, k).side
+    if keep is .Some(o) { if o.beside { return aside_with(area, k, bounds, shapes, std.f32.max(o.share * w, 200.0 * k), .Some(o.breaks)) } }
+    let best = aside_with(area, k, bounds, shapes, 240.0 * k, .None)
+    let worth = best.worth()
+    for i in 13u32..32u32 {
+        let p = aside_with(area, k, bounds, shapes, i.to_f32() * 20.0 * k, .None)
+        if p.roomy() && p.worth() > worth * 1.01 {
+            worth = p.worth()
+            best = p
+        }
+    }
+    best
+}
+
+/// The same with at least this much width for the captures.
+priv fn aside_with(area: ui.Rect, k: f32, bounds: Area, shapes: [f32], least: f32, keep: Option<u32>) -> Plan {
+    let s = space_of(area, k)
+    let w = area.w - 2.0 * s.side
+    let between = 34.0 * k
+    let lines = s.top + s.above_row + s.row + s.bottom
+    let size = Map.new(bounds, std.f32.max(w - between - least, 90.0), std.f32.max(area.h - lines, 90.0), 0.0, 0.0).all()
+    let col = std.f32.max(std.f32.min(w - between - size.w, 620.0 * k), 90.0)
+    let high = size.h + s.above_row + s.row
+    let left = area.x + area.w / 2.0 - (size.w + between + col) / 2.0
+    let top = area.y + s.top + std.f32.max(area.h - s.top - s.bottom - high, 0.0) * 0.45
+    let map = Map.new(bounds, size.w, size.h, left + size.w / 2.0, top)
+    let actions = box(left, below(map.all()) + s.above_row, size.w, s.row)
+    let head = box(left + size.w + between, top, col, s.head)
+    let most = std.f32.min(240.0 * k, size.h * 0.9)
+    rows_of(shapes, col, s.tiles, high - s.head, most, most, keep).plan(k, map, actions, head, .Some(least / w))
+}
+
+/// How high pictures of these shapes are when they fill `col` side by side.
+priv fn across(shapes: [f32], col: f32, gap: f32) -> f32 {
+    let sum: f32 = 0.0
+    for s in shapes { sum += s }
+    (col - gap * (shapes.len() - 1).to_f32()) / sum
+}
+
+/// Pictures in rows, from the origin.
+priv struct Rows { tiles: Vec<ui.Rect> = [], h: f32 = 0.0, breaks: u32 = 0 }
+
+/// `share` is set for captures beside the map.
+priv fn Rows.plan(r: Rows, k: f32, map: Map, actions: ui.Rect, head: ui.Rect, share: Option<f32>) -> Plan {
+    let tallest: f32 = 0.0
+    let tiles: Vec<ui.Rect> = []
+    for t in r.tiles {
+        tallest = std.f32.max(tallest, t.h)
+        tiles.push(box(t.x + head.x, t.y + below(head), t.w, t.h))
+    }
+    Plan { k, map, actions, head, tiles, order: Order { beside: share is .Some(_), share: share ?? 0.0, breaks: r.breaks, tallest } }
+}
+
+/// Pictures of these shapes (width over height) in rows across `col`, in `room` of height, none
+/// higher than `one` in a single row or `many` in several. Of every way to break them into rows it
+/// takes the one that shows the most, as long as the rows are about as high as each other and fill
+/// the width; only the last may end early. `keep` asks for one of those ways.
+priv fn rows_of(shapes: [f32], col: f32, gap: f32, room: f32, one: f32, many: f32, keep: Option<u32>) -> Rows {
+    let n = shapes.len()
+    let best = Rows {}
+    if n == 0 { return best }
+    let most: f32 = -1.0e30
+    let from: u32 = keep ?? 0
+    let to: u32 = if keep is .Some(b) { b + 1 } else { 1u32 << (n - 1).to_u32() }
+    for breaks in from..to {
+        // Where every row begins; the last entry is the end.
+        let starts: Vec<u64> = [0u64]
+        for i in 0..n { if i + 1 == n || breaks >> i.to_u32() & 1 == 1 { starts.push(i + 1) } }
+        let count = starts.len() - 1
+        let last = count - 1
+        let limit = if last == 0 { one } else { many }
+        let high: Vec<f32> = []
+        for i in 0..count { high.push(std.f32.min(across(shapes[starts[i]..starts[i + 1]], col, gap), limit)) }
+        if last > 0 {
+            let least: f32 = 1.0e30
+            let top: f32 = 0.0
+            for i in 0..last {
+                least = std.f32.min(least, high[i])
+                top = std.f32.max(top, high[i])
+            }
+            if high[last] > least * 1.6 { high[last] = top }
+        }
+        let sum: f32 = 0.0
+        for h in high { sum += h }
+        let fits = std.f32.min(std.f32.max(room - gap * last.to_f32(), 1.0) / sum, 1.0)
+        let least: f32 = 1.0e30
+        let top: f32 = 0.0
+        for i in 0..count {
+            high[i] = high[i] * fits
+            least = std.f32.min(least, high[i])
+            top = std.f32.max(top, high[i])
+        }
+
+        let tiles: Vec<ui.Rect> = []
+        let y: f32 = 0.0
+        let score: f32 = 0.0
+        let even = top <= least * 1.6
+        for i in 0..count {
+            let h = high[i]
+            // One that nearly fills the width is widened until it does.
+            let f = across(shapes[starts[i]..starts[i + 1]], col, gap) / h
+            let wide: f32 = if f < 1.3 { f } else { 1.0 }
+            let x: f32 = 0.0
+            for j in starts[i]..starts[i + 1] {
+                tiles.push(box(x, y, h * shapes[j] * wide, h))
+                x += h * shapes[j] * wide + gap
+            }
+            let used = x - gap
+            even = even && used >= col * (if i < last { 0.99 } else { 0.4 })
+            // What stays empty beside a row counts against it, and so does cutting pictures.
+            score += h * used * (1.5 - wide / 2.0) - h * (col - used)
+            y += h + gap
+        }
+        if (last == 0 || even || keep is .Some(_)) && score > most + 1.0 {
+            most = score
+            best = Rows { tiles, h: y - gap, breaks }
+        }
+    }
+    best
+}
+
+priv const TEST_SHAPES: [f32; 6] = [1.78, 0.75, 2.6, 1.0, 2.4, 1.33]
+
+/// The page of a window this large, and what is left of it next to open settings.
+priv fn test_areas(w: f32, h: f32) -> (ui.Rect, ui.Rect) {
+    (box(0.0, 48.0, w, h), box(0.0, 48.0, if w >= PANEL_BESIDE { w - (PANEL_W + PANEL_GAP) * page_scale(w, h) } else { w }, h))
+}
+
+priv fn holds(a: ui.Rect, b: ui.Rect) -> bool { b.x >= a.x - 0.5 && b.y >= a.y - 0.5 && right_of(b) <= right_of(a) + 0.5 && below(b) <= below(a) + 0.5 }
+
+priv fn meets(a: ui.Rect, b: ui.Rect) -> bool { a.x + 0.5 < right_of(b) - 0.5 && b.x + 0.5 < right_of(a) - 0.5 && a.y + 0.5 < below(b) - 0.5 && b.y + 0.5 < below(a) - 0.5 }
+
+test "the page fits at any size" {
+    for bounds in [area(0, 0, 6400, 2160), area(0, 0, 1920, 1080), area(-1080, -420, 5560, 1920), area(0, 0, 1080, 1920), area(0, 0, 5120, 1440)] {
+        for wi in 0u32..8u32 { for hi in 0u32..6u32 {
+            let a = test_areas(640.0 + 251.0 * wi.to_f32(), 430.0 + 199.0 * hi.to_f32())
+            for n in 0u64..7u64 {
+                for area in [a.0, a.1] {
+                    let p = Plan.new(a.0, area, area, bounds, TEST_SHAPES[0..n])
+                    assert p.tiles.len() == n
+                    let parts: Vec<ui.Rect> = [p.map.all(), p.actions, p.head]
+                    for t in p.tiles { parts.push(t) }
+                    for i in 0..parts.len() {
+                        assert holds(area, parts[i])
+                        for j in i + 1..parts.len() { assert !meets(parts[i], parts[j]) }
+                    }
+                    // The map stays the main thing, and captures stay big enough to use.
+                    for t in p.tiles { assert t.h < p.map.all().h && t.h > 34.0 }
+                }
+            }
+        } }
+    }
+}
+
+test "larger windows are used" {
+    let two = area(0, 0, 6400, 2160)
+    let one = area(0, 0, 1920, 1080)
+    // The default window, a full HD one, a very wide one and a tall one.
+    for z in [(1096.0f32, 711.0f32), (1920.0, 984.0), (2560.0, 1000.0), (900.0, 1100.0)] {
+        for bounds in [two, one] {
+            let a = test_areas(z.0, z.1).0
+            let p = Plan.new(a, a, a, bounds, TEST_SHAPES[0..5])
+            let lo = std.f32.min(p.map.all().x, p.actions.x)
+            let hi = std.f32.max(right_of(p.map.all()), right_of(p.actions))
+            let end = below(p.actions)
+            for t in p.tiles {
+                lo = std.f32.min(lo, t.x)
+                hi = std.f32.max(hi, right_of(t))
+                end = std.f32.max(end, below(t))
+            }
+            assert (hi - lo) / a.w > 0.70 && (end - p.map.all().y) / a.h > 0.70
+        }
+    }
+    assert !test_beside(1096.0, 711.0, two) && !test_beside(1096.0, 711.0, one)
+    assert test_beside(1920.0, 984.0, one) && test_beside(1900.0, 712.0, two) && test_beside(1900.0, 712.0, one)
+}
+
+priv fn test_beside(w: f32, h: f32, b: Area) -> bool {
+    let a = test_areas(w, h).0
+    Plan.new(a, a, a, b, TEST_SHAPES[0..5]).order.beside
+}
+
+test "everything grows with the page" {
+    assert page_scale(DESIGN_W, DESIGN_H) == 1.0
+    for wi in 0u32..14u32 { for hi in 0u32..12u32 {
+        let w = 640.0 + 251.0 * wi.to_f32()
+        let h = 430.0 + 157.0 * hi.to_f32()
+        let z = page_scale(w, h)
+        let a = test_areas(w, h)
+        assert z == Plan.new(a.0, a.1, a.1, area(0, 0, 6400, 2160), TEST_SHAPES[0..3]).k
+        // What fits in the default window fits in any larger one.
+        assert z == 1.0 || DESIGN_W * z <= w && DESIGN_H * z <= h
+    } }
+    // Maximised on a full HD display, a 1440p one and a 4K one.
+    let hd = page_scale(1920.0, 984.0)
+    let qhd = page_scale(2560.0, 1344.0)
+    let uhd = page_scale(3840.0, 2064.0)
+    assert hd > 1.3 && qhd > MOST_SCALE - 1.0 / 32.0 && uhd == qhd
+}
+
+test "the map goes both ways" {
+    let m = Map.new(area(-1920, -200, 5760, 2360), 900.0, 400.0, 500.0, 60.0)
+    let a = m.all()
+    assert std.f32.abs(a.w - 900.0) < 0.01 && std.f32.abs(a.x + a.w / 2.0 - 500.0) < 0.01 && std.f32.abs(a.y - 60.0) < 0.01
+    for p in [spot(-1920, -200), spot(100, 900), spot(3000, 2000)] {
+        let r = m.rect(area(p.x, p.y, 1, 1))
+        let q = m.desktop(r.x + r.w / 2.0, r.y + r.h / 2.0)
+        assert close(q.x, p.x, 1) && close(q.y, p.y, 1)
+    }
+    // Outside the displays: the nearest pixel of them.
+    assert m.desktop(-50.0, 9999.0) == spot(-1920, 2159)
+}

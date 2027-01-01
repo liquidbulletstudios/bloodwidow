@@ -1,0 +1,680 @@
+// Copyright (c) 2026-2027 LIQUIDBULLET Studios. All rights reserved.
+// Source available, not open source: LICENSE.txt in the project root says what is allowed.
+/// The panel beside the page: settings, or the welcome on the first run. Its measures are those of
+/// the default window; `z` says how much larger everything is.
+namespace bloodwidow
+
+/// How wide everything on the panel is, and the lines at its foot.
+priv const VERSION: str = "0.2.1"
+priv const PREFS_W: f32 = 348.0
+priv const PREFS_FOOT: f32 = 64.0
+priv const ABOUT: str = "Freeware by LIQUIDBULLET Studios LLC, free for personal and commercial use"
+
+/// The keys that work while a capture is open (fixed, shown for reference).
+priv const CAPTURE_KEYS: [(str, str); 13] = [
+    ("Copy", "Enter"), ("Edit", "E"), ("Pin to screen", "P"), ("Copy the text", "T"), ("Copy the QR code", "Q"), ("Scroll and capture all of it", "S"), ("Record it as a video", "R"), ("Select the last area", "L"), ("Select this display", "Ctrl+A"), ("Select every display", "Ctrl+Shift+A")
+    ("Move by one pixel", "Arrows"), ("Copy the colour under the cursor", "C"), ("Cancel", "Esc")
+]
+
+priv const COLOUR_NAMES: [str; 6] = ["Accent", "Selection", "Background", "Cards", "Text", "Highlight"]
+priv const COLOUR_NOTES: [str; 6] = [
+    "The main button, switches and keyboard focus", "The frame around what you capture", "Behind everything"
+    "Panels, notifications and menus", "Words and icons", "The chosen option and the active tool"
+]
+
+/// The user's own choice for colour `i`, in the order of those names.
+pub fn Colours.own(c: Colours, i: u64) -> Option<Rgb> {
+    match i { 0 => c.accent, 1 => c.selection, 2 => c.background, 3 => c.cards, 4 => c.text, _ => c.banner }
+}
+
+pub fn Colours.set(mut c: Colours, i: u64, to: Option<Rgb>) {
+    match i {
+        0 => c.accent = to
+        1 => c.selection = to
+        2 => c.background = to
+        3 => c.cards = to
+        4 => c.text = to
+        _ => c.banner = to
+    }
+}
+
+/// What it is at the moment, chosen or not.
+priv fn colour_now(k: Look, c: Colours, i: u64) -> Rgb {
+    c.own(i) ?? (match i { 0 => k.p.accent, 1 => k.p.selection, 2 => k.p.bg, 3 => k.p.raised, 4 => k.p.text, _ => k.p.inverse })
+}
+
+priv fn draw_panel(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let r = h.panel
+    // Over the page as an overlay: nothing under it takes its clicks.
+    let style = v.style(if h.beside { ui.Style { bg: .Some(k.raised), radius: k.round(R_PANEL) } } else { ui.Style { overlay: true, ..panel_style(k, R_PANEL, 1.0) } })
+    put(mut v, "panel", r, style) { mut v => if h.welcome { draw_welcome(h, mut v) } else { draw_settings(h, mut v) } }
+}
+
+priv fn draw_settings(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.z
+    let r = h.panel
+    // About, the settings file, and the way out.
+    let foot = r.h - 48.0 * z
+    words(mut v, box(28.0 * z, foot, 200.0 * z, 34.0 * z), "Blood Widow $VERSION", sans(12.5 * z), k.dim)
+    let quit = Face { kind: .Quiet, label: "Quit", says: "Quit Blood Widow", h: 30.0, on_panel: true, z }
+    let file = Face { kind: .Quiet, label: "Settings file", h: 30.0, on_panel: true, z }
+    let wq = button_width(mut v, quit)
+    let wf = button_width(mut v, file)
+    let tabs = [("General", Part.General), ("Shortcuts", Part.Shortcuts), ("Video", Part.Video), ("Look", Part.Look)]
+    let x = 28.0 * z
+    for i in 0..4 {
+        // The parts of settings, as words: the open one lit.
+        let w = v.measure_text(tabs[i].0, strong(19.0 * z))
+        let on = h.part == tabs[i].1
+        put(mut v, tabs[i].0, box(x - 4.0 * z, 18.0 * z, w + 8.0 * z, 30.0 * z), ui.StyleId.none()) { mut v =>
+            v.on_click(.Turn { to: tabs[i].1 })
+            v.describe_label(tabs[i].0)
+            v.describe_radio(on)
+            let over = v.hover_within(v.scope_id())
+            words(mut v, box(4.0 * z, 0.0, w + 4.0 * z, 30.0 * z), tabs[i].0, strong(19.0 * z), if on { k.text } else if over { k.dim } else { k.faint })
+        }
+        x += w + 20.0 * z
+    }
+    // Its own scroll position for each part.
+    put(mut v, "body", box(0.0, 56.0 * z, r.w, r.h - (56.0 + PREFS_FOOT) * z), ui.StyleId.none()) { mut v =>
+        let clear = v.style(ui.Style { pad: ui.Insets { left: 28.0 * z, right: 28.0 * z, top: 6.0 * z, bottom: 6.0 * z } })
+        v.scroll(match h.part { .General => "general", .Shortcuts => "shortcuts", .Video => "video", .Look => "look" }, ui.Box { w: .Fill, h: .Fill, style: clear }) { mut v =>
+            match h.part {
+                .General => draw_general(h, mut v)
+                .Shortcuts => draw_shortcuts(h, mut v)
+                .Video => draw_video(h, mut v)
+                .Look => draw_look(h, mut v)
+            }
+        }
+    }
+    put(mut v, "about", box(26.0 * z, foot + 6.0 * z, 110.0 * z, 22.0 * z), ui.StyleId.none()) { mut v => if h.on_about { tell_tip(k, v.scope_id(), ABOUT, "") } }
+    put(mut v, "file", box(r.w - 20.0 * z - wq - wf, foot + 2.0 * z, wf, 30.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, file, .File) }
+    put(mut v, "quit", box(r.w - 18.0 * z - wq, foot + 2.0 * z, wq, 30.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, quit, .Quit) }
+}
+
+// ---------------------------------------------------------------------------
+// Rows and controls
+// ---------------------------------------------------------------------------
+
+/// One setting: its name and its control on one line, a note under the name.
+@inline
+priv fn setting(mut v: ui.View<HomeMsg>, key: str, k: Look, z: f32, title: str, note: str, control: |mut ui.View<HomeMsg>| -> ()) {
+    let room = v.style(ui.Style { pad: ui.Insets.xy(0.0, 8.0 * z) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: room }) { mut v => 
+        setting_line(mut v, k, z, title) { mut v => control(mut v) }
+        setting_note(mut v, k, z, note)
+    }
+}
+
+@inline
+priv fn setting_line(mut v: ui.View<HomeMsg>, k: Look, z: f32, title: str, control: |mut ui.View<HomeMsg>| -> ()) {
+    v.stack("line", ui.Box { w: .Fill, h: fixed(30.0 * z) }) { mut v =>
+        words(mut v, box(0.0, 0.0, PREFS_W * z, 30.0 * z), title, sans(14.0 * z), k.text)
+        v.row("end", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 6.0 * z }) { mut v => control(mut v) }
+    }
+}
+
+priv fn setting_note(mut v: ui.View<HomeMsg>, k: Look, z: f32, note: str) {
+    // As far as a switch, so that the short notes stay on one line and the rows evenly apart.
+    if note.len() > 0 { v.stack("note", ui.Box { w: fixed((PREFS_W - 40.0) * z), h: .Hug }) { mut v => passage(mut v, "text", note, sans(12.5 * z), k.faint) } }
+}
+
+/// A setting with a switch, all of it one control: its name and its note flip it too.
+priv fn flip(mut v: ui.View<HomeMsg>, key: str, k: Look, z: f32, title: str, note: str, on: bool, what: Switch) {
+    let room = v.style(ui.Style { pad: ui.Insets.xy(0.0, 8.0 * z) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: room }) { mut v =>
+        v.on_click(.Flip { what })
+        v.describe_label(title)
+        v.describe_switch(on)
+        let over = v.hover_within(v.scope_id())
+        setting_line(mut v, k, z, title) { mut v => switch(mut v, k, z, on, over) }
+        setting_note(mut v, k, z, note)
+    }
+}
+
+/// The switch in it, which the keyboard's ring goes around.
+pub fn switch_in(setting: ui.Id) -> ui.Id { setting.child("line").child("end").child("switch") }
+
+priv fn switch<M>(mut v: ui.View<M>, k: Look, z: f32, on: bool, over: bool) {
+    v.stack("switch", ui.Box { w: fixed(40.0 * z), h: fixed(22.0 * z) }) { mut v =>
+        let quick = motion.Spring { duration: 0.14, bounce: 0.0 }
+        let t = v.spring("on", if on { 1.0 } else { 0.0 }, motion.Token { enter: quick, exit: quick })
+        let r: f32 = (if over { 8.0 } else { 7.0 }) * z
+        fill(mut v, box(0.0, 0.0, 40.0 * z, 22.0 * z), ui.Color.mix_srgb(if over { k.line_strong } else { k.surface_hi }, k.accent, t), k.round(11.0 * z))
+        fill(mut v, box((11.0 + 18.0 * t) * z - r, 11.0 * z - r, r * 2.0, r * 2.0), ui.Color.mix_srgb(if k.p.light { ink(WHITE) } else { k.dim }, k.on_accent, t), k.round(r))
+    }
+}
+
+/// A few options side by side; the mark slides to the one you take.
+priv fn choice(mut v: ui.View<HomeMsg>, key: str, k: Look, z: f32, names: [str], now: u64, send: |u64| -> HomeMsg) {
+    let font = strong(12.5 * z)
+    let xs: Vec<f32> = [2.0 * z]
+    for n in names { xs.push(xs[xs.len() - 1] + std.f32.ceil(v.measure_text(n, font)) + 24.0 * z) }
+    let w = xs[names.len()] + 2.0 * z
+    let high = 30.0 * z
+    v.stack(key, ui.Box { w: fixed(w), h: fixed(high) }) { mut v =>
+        let quick = motion.Spring { duration: 0.14, bounce: 0.0 }
+        let move_by = motion.Token { enter: quick, exit: quick }
+        // In the measures of the default window: it must not slide when the window grows.
+        let x = v.spring("x", xs[now] / z, move_by) * z
+        let t = v.spring("w", (xs[now + 1] - xs[now]) / z, move_by) * z
+        fill(mut v, box(0.0, 0.0, w, high), k.surface, k.round(R_CTRL * z))
+        fill(mut v, box(x, 2.0 * z, t, 26.0 * z), k.inverse, k.round(6.0 * z))
+        for i in 0..names.len() {
+            v.stack_at("option", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: xs[i] } }) { mut v =>
+                v.stack("at", ui.Box { w: fixed(xs[i + 1] - xs[i]), h: fixed(high) }) { mut v =>
+                    v.on_click(send(i))
+                    v.describe_label(names[i])
+                    v.describe_radio(i == now)
+                    let over = v.hover_within(v.scope_id())
+                    words(mut v, box(0.0, 0.0, xs[i + 1] - xs[i], high), names[i], ui.Font.aligned(12.5 * z, ui.FACE_SEMIBOLD, .Center), if i == now { k.on_inverse } else if over { k.text } else { k.dim })
+                }
+            }
+        }
+    }
+}
+
+/// A quiet button whose words line up with the rows.
+priv fn back(mut v: ui.View<HomeMsg>, key: str, k: Look, z: f32, text: str, move msg: HomeMsg) {
+    let f = Face { kind: .Quiet, label: text.clone(), h: 30.0, on_panel: true, z }
+    let w = button_width(mut v, f)
+    // The words line up with the rows above, so the button begins a little to the left of them.
+    // Without a width of its own it would be squeezed into the row.
+    v.row(key, ui.Box { w: fixed(w - 10.0 * z), h: fixed(30.0 * z), align: .Center, justify: .End }) { mut v => button(mut v, "b", k, Face { w: w / z, ..f }, move msg) }
+}
+
+// ---------------------------------------------------------------------------
+// General
+// ---------------------------------------------------------------------------
+
+priv const STAYS: [f32; 4] = [2.0, 4.0, 6.0, 10.0]
+
+priv fn draw_general(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.z
+    let bar = h.s.capture_mode == .ActionBar
+    setting(mut v, "mode", k, z, "After selecting", if bar { "Adjust it, then copy, edit or pin." } else { "It is copied the moment you let go." }) { mut v =>
+        choice(mut v, "choice", k, z, ["Action bar", "Copy at once"], if bar { 0 } else { 1 }) { i => HomeMsg.Mode { m: if i == 0 { .ActionBar } else { .Instant } } }
+    }
+    flip(mut v, "lens", k, z, "Magnifier", "The pixels under the cursor up close, with their colour.", h.s.magnifier, .Lens)
+    flip(mut v, "guides", k, z, "Guide lines", "Across the display while you aim.", h.s.guides, .Guides)
+    flip(mut v, "windows", k, z, "Pick windows", "The one under the cursor lights up; a click takes it.", h.s.windows, .Windows)
+    flip(mut v, "card", k, z, "Notification", "A small card after copying, with the picture on it.", h.s.toast, .Card)
+    if h.s.toast {
+        let now: u64 = 1
+        for i in 0..STAYS.len() { if STAYS[i] == h.s.toast_seconds { now = i } }
+        setting(mut v, "stay", k, z, "Stays for", "Pointing at it keeps it there.") { mut v =>
+            choice(mut v, "choice", k, z, ["2 s", "4 s", "6 s", "10 s"], now) { i => HomeMsg.Stay { s: STAYS[i] } }
+        }
+        setting(mut v, "size", k, z, "Size", "Picking one shows it.") { mut v =>
+            choice(mut v, "choice", k, z, ["Small", "Medium", "Large"], match h.s.toast_size { .Small => 0, .Medium => 1, .Large => 2 }) { i => HomeMsg.CardSize { to: match i { 0 => .Small, 1 => .Medium, _ => .Large } } }
+        }
+    }
+    flip(mut v, "sound", k, z, "Capture sound", "A soft camera click when you capture something.", h.s.sound, .Sound)
+    flip(mut v, "startup", k, z, "Start with Windows", "Waits quietly in the tray when you sign in.", h.s.start_with_windows, .Startup)
+    if h.has_news { flip(mut v, "news", k, z, "Check for updates", "Asks GitHub at start. Off, it never uses the internet.", h.s.news, .News) }
+    flip(mut v, "ready", k, z, "Always ready", "A few megabytes stay in memory so no capture waits.", h.s.ready, .Ready)
+    flip(mut v, "swift", k, z, "Faster freeze", "Holds graphics memory so captures appear sooner.", h.s.swift, .Swift)
+}
+
+// ---------------------------------------------------------------------------
+// Video
+// ---------------------------------------------------------------------------
+
+priv const RATES: [u32; 3] = [30, 60, 120]
+
+priv fn draw_video(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.z
+    setting(mut v, "rate", k, z, "Frames per second", "More look smoother; the file gets larger.") { mut v =>
+        choice(mut v, "choice", k, z, ["30", "60", "120"], match h.s.film_rate { 30 => 0, 120 => 2, _ => 1 }) { i => HomeMsg.Rate { to: RATES[i] } }
+    }
+    flip(mut v, "sound", k, z, "Computer sound", "What you hear from the speakers or headphones.", h.s.film_sound, .FilmSound)
+    flip(mut v, "mic", k, z, "Microphone", "Your voice, together with the computer sound.", h.s.film_mic, .FilmMic)
+    flip(mut v, "pointer", k, z, "Show the cursor", "It is drawn into the video.", h.s.film_pointer, .FilmPointer)
+    v.stack("where", ui.Box { w: .Fill, h: fixed(44.0 * z) }) { mut v => words(mut v, box(0.0, 10.0 * z, PREFS_W * z, 22.0 * z), "Videos are saved in Videos\\Blood Widow.", sans(12.5 * z), k.dim) }
+}
+
+// ---------------------------------------------------------------------------
+// Shortcuts
+// ---------------------------------------------------------------------------
+
+pub fn Settings.keys_of(s: Settings, d: Deed) -> [Hotkey] { match d { .Region => s.region_keys, .Display => s.display_keys, .Again => s.again_keys, .Read => s.read_keys, .Film => s.film_keys } }
+
+pub fn Settings.set_keys(mut s: Settings, d: Deed, move list: Vec<Hotkey>) {
+    match d { .Region => s.region_keys = list, .Display => s.display_keys = list, .Again => s.again_keys = list, .Read => s.read_keys = list, .Film => s.film_keys = list }
+}
+
+/// Whether the keys held before the last one of some shortcut are exactly those of `with`.
+pub fn Settings.begins(s: Settings, with: Hotkey) -> bool {
+    for d in DEEDS { for k in s.keys_of(d) { if k.ctrl == with.ctrl && k.alt == with.alt && k.shift == with.shift && k.win == with.win { return true } } }
+    false
+}
+
+/// Whether some shortcut is one key alone: nothing goes down before it that could announce it.
+pub fn Settings.bare(s: Settings) -> bool { s.begins(Hotkey {}) }
+
+/// Whether every shortcut is the same in both.
+pub fn Settings.same_keys(s: Settings, o: Settings) -> bool {
+    for d in DEEDS { if s.keys_of(d) != o.keys_of(d) { return false } }
+    true
+}
+
+priv fn draw_shortcuts(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.z
+    draw_deed(h, mut v, .Region, "Select a region", "region")
+    draw_deed(h, mut v, .Display, "Copy the display under the cursor", "full display")
+    draw_deed(h, mut v, .Again, "Copy the last area again", "last area")
+    draw_deed(h, mut v, .Read, "Copy text or a QR code", "text")
+    draw_deed(h, mut v, .Film, "Record a video, or stop", "video")
+    let usual = Settings {}
+    if h.recording is .None && !h.s.same_keys(usual) {
+        back(mut v, "usual", k, z, "Back to the standard shortcuts", .UsualKeys)
+        v.stack("gap", ui.Box { w: .Fill, h: fixed(6.0 * z) }) { mut _ => {} }
+    }
+    flip(mut v, "snip", k, z, "Turn off Windows’ own Win+Shift+S", "Then Blood Widow can have it. This also turns off Win+S (search) and applies after you next sign in.", h.snip_off, .SnipOff)
+    v.stack("fixed", ui.Box { w: .Fill, h: fixed(30.0 * z) }) { mut v => words(mut v, box(0.0, 8.0 * z, PREFS_W * z, 22.0 * z), "While capturing", strong(13.5 * z), k.text) }
+    let line = 27.0 * z
+    for i in 0..CAPTURE_KEYS.len() {
+        v.stack_at("key", i, ui.Box { w: .Fill, h: fixed(line) }) { mut v =>
+            words(mut v, box(0.0, 0.0, PREFS_W * z, line), CAPTURE_KEYS[i].0, sans(13.0 * z), k.dim)
+            let w = keys_width(mut v, CAPTURE_KEYS[i].1, 0.88 * z)
+            let _ = paint_keys(mut v, k, PREFS_W * z - w, line / 2.0, CAPTURE_KEYS[i].1, 0.88 * z, k.surface, k.dim)
+        }
+    }
+}
+
+/// One action's shortcuts.
+priv fn draw_deed(h: HomeView, mut v: ui.View<HomeMsg>, d: Deed, title: str, what: str) {
+    let k = h.k
+    let mine = h.recording is .Some(r) && r == d
+    let list = h.s.keys_of(d)
+    let z = h.z
+    let wide = PREFS_W * z
+    let room = v.style(ui.Style { pad: ui.Insets { top: 8.0 * z, bottom: 12.0 * z } })
+    v.col(what, ui.Box { w: .Fill, h: .Hug, gap: 6.0 * z, style: room }) { mut v =>
+        setting_line(mut v, k, z, title) { mut v =>
+            if mine {
+                button(mut v, "stop", k, Face { kind: .Quiet, label: "Cancel", h: 30.0, on_panel: true, z }, .NoRecord)
+            } else {
+                button(mut v, "add", k, Face { icon: .Some(.Add), label: "Add", h: 30.0, z }, .Record { d })
+            }
+        }
+        if mine {
+            v.stack("press", ui.Box { w: .Fill, h: fixed(40.0 * z) }) { mut v =>
+                fill(mut v, box(0.0, 0.0, wide, 40.0 * z), k.surface, k.round(R_CTRL * z))
+                words(mut v, box(14.0 * z, 0.0, 200.0 * z, 40.0 * z), "Press the keys to use", strong(13.5 * z), k.accent)
+                words(mut v, box(0.0, 0.0, wide - 14.0 * z, 40.0 * z), "to cancel", ui.Font.aligned(12.5 * z, ui.FACE_REGULAR, .Right), k.dim)
+                let w = v.measure_text("to cancel", sans(12.5 * z)) + 7.0 * z + keys_width(mut v, "Esc", 0.88 * z)
+                let _ = paint_keys(mut v, k, wide - 14.0 * z - w, 20.0 * z, "Esc", 0.88 * z, k.surface_hi, k.dim)
+            }
+        } else if list.len() == 0 {
+            v.stack("none", ui.Box { w: .Fill, h: fixed(22.0 * z) }) { mut v => words(mut v, box(0.0, 0.0, wide, 22.0 * z), "None yet", sans(13.0 * z), k.faint) }
+        } else {
+            // In lines, as many to each as fit.
+            let at: Vec<ui.Rect> = []
+            let x: f32 = 0.0
+            let y: f32 = 0.0
+            for i in 0..list.len() {
+                let w = keys_width(mut v, list[i].text(), 1.05 * z) + 26.0 * z
+                if x > 0.0 && x + w > wide {
+                    x = 0.0
+                    y += 34.0 * z
+                }
+                at.push(box(x, y, w, 26.0 * z))
+                x += w + 14.0 * z
+            }
+            v.stack("list", ui.Box { w: .Fill, h: fixed(y + 26.0 * z) }) { mut v =>
+                for i in 0..list.len() { let _ = paint_keys(mut v, k, at[i].x, at[i].y + 13.0 * z, list[i].text(), 1.05 * z, k.surface, k.dim) }
+                for i in 0..list.len() {
+                    v.stack_at("remove", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: right_of(at[i]) - 24.0 * z, top: at[i].y + z } }) { mut v =>
+                        button(mut v, "b", k, Face { kind: .Quiet, icon: .Some(.Close), says: "Remove ${list[i].text()}", h: 24.0, icon_size: 13.0, on_panel: true, z }, .Remove { d, i })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Look
+// ---------------------------------------------------------------------------
+
+/// Colours without the screen dim, which is not part of a look.
+pub fn Colours.look(c: Colours) -> Colours { Colours { dim: .None, ..c } }
+
+priv fn draw_look(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.z
+    let c = h.s.colours
+    setting(mut v, "theme", k, z, "Theme", "") { mut v =>
+        choice(mut v, "choice", k, z, ["Light", "Dark", "System"], match h.s.theme { .Light => 0, .Dark => 1, .System => 2 }) { i => HomeMsg.Theme { t: match i { 0 => .Light, 1 => .Dark, _ => .System } } }
+    }
+    // This note reaches under the buttons, so it stands halfway between them and the looks: with
+    // the room there is around it, its capitals have 13 above and below.
+    if c.background is .Some(_) {
+        v.stack("decides", ui.Box { w: .Fill, h: fixed(17.0 * z) }) { mut v => words(mut v, box(0.0, 0.0, PREFS_W * z, 18.0 * z), "Your background colour decides light or dark.", sans(12.5 * z), k.faint) }
+    }
+    // Ready-made looks, three across, each a small picture of itself.
+    let all = presets()
+    let high = std.f32.round(58.0 * z)
+    let each = high + 10.0 * z
+    v.stack("looks", ui.Box { w: .Fill, h: fixed(10.0 * z + each * 3.0) }) { mut v =>
+        let w = 109.0 * z
+        for i in 0..all.len() {
+            let r = box((i % 3).to_f32() * (w + 10.5 * z), 10.0 * z + (i / 3).to_f32() * each, w, high)
+            v.stack_at("look", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+                v.stack("at", ui.Box { w: fixed(r.w), h: fixed(r.h) }) { mut v => look_tile(mut v, k, z, high, i, all[i].name, palette(k.p.light, all[i].c), c.look() == all[i].c) }
+            }
+        }
+    }
+    // Every colour of it, to change one by one.
+    let first = 6.0 * z
+    let line = 46.0 * z
+    v.stack("colours", ui.Box { w: .Fill, h: fixed(first + line * 3.0) }) { mut v =>
+        for i in 0u64..6u64 {
+            v.stack_at("colour", i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: (i % 2).to_f32() * 179.0 * z, top: first + (i / 2).to_f32() * line } }) { mut v =>
+                v.stack("at", ui.Box { w: fixed(169.0 * z), h: fixed(44.0 * z) }) { mut v => colour_cell(h, mut v, i) }
+            }
+        }
+    }
+    let dim = h.s.colours.dim ?? DIM
+    setting(mut v, "dim", k, z, "Screen dim", "") { mut v =>
+        label(mut v, "percent", "${(dim.to_f32() / 2.55 + 0.5).to_i32()}%", sans(13.0 * z), k.dim)
+        v.stack("gap", ui.Box { w: fixed(4.0 * z), h: fixed(4.0 * z) }) { mut _ => {} }
+        slider(mut v, "s", k, "Screen dim", dim.to_f32(), 0.0, 230.0, 176.0, z) { to, done => HomeMsg.Dim { to, done } }
+    }
+    if c != (Colours {}) { back(mut v, "usual", k, z, "Back to the standard colours", .UsualColours) }
+}
+
+/// A ready-made look: its background, its name, a card and its accent. The one in use is framed.
+priv fn look_tile(mut v: ui.View<HomeMsg>, k: Look, z: f32, high: f32, i: u64, name: str, p: Palette, on: bool) {
+    v.on_click(.Preset { i })
+    v.describe_label("$name look")
+    v.describe_radio(on)
+    let over = v.hover_within(v.scope_id())
+    // So a look with the panel's own colour still has an edge.
+    let edge = if on { ui.Color.clear() } else if over { k.dim } else { k.line }
+    let all = box(0.0, 0.0, 109.0 * z, high)
+    let _ = v.paint_rect(ui.PaintRect { at: all, fill: ink(p.bg), radius: k.round(R_CTRL * z), border_w: 1.0, border_color: edge })
+    words(mut v, box(11.0 * z, 8.0 * z, 90.0 * z, 18.0 * z), name, strong(12.0 * z), ink(p.text))
+    let y = high - 22.0 * z
+    fill(mut v, box(11.0 * z, y, 30.0 * z, 12.0 * z), ink(p.accent), k.round(4.0 * z))
+    fill(mut v, box(46.0 * z, y, 52.0 * z, 12.0 * z), ink(p.raised), k.round(4.0 * z))
+    if on { paint_frame(mut v, k, all, 0.8 * z, 1.0, false, ink_a(k.p.selection, 210)) }
+}
+
+/// One colour that can be changed: a sample of it, its name and its value. Opens the picker.
+priv fn colour_cell(h: HomeView, mut v: ui.View<HomeMsg>, i: u64) {
+    let k = h.k
+    let z = h.z
+    let now = colour_now(k, h.s.colours, i)
+    v.on_click(.Pick { i })
+    v.describe_label("${COLOUR_NAMES[i]} colour, ${hex(now)}")
+    let open = h.picking is .Some(p) && p == i
+    if open || v.hover_within(v.scope_id()) { fill(mut v, box(-4.0 * z, 0.0, 177.0 * z, 44.0 * z), k.surface, k.round(R_CTRL * z)) }
+    let _ = v.paint_rect(ui.PaintRect { at: box(2.0 * z, 8.0 * z, 28.0 * z, 28.0 * z), fill: ink(now), radius: k.round(7.0 * z), border_w: 1.0, border_color: k.line_strong })
+    words(mut v, box(40.0 * z, 5.0 * z, 120.0 * z, 18.0 * z), COLOUR_NAMES[i], sans(13.5 * z), k.text)
+    words(mut v, box(40.0 * z, 23.0 * z, 120.0 * z, 16.0 * z), hex(now), mono(11.0 * z), if h.s.colours.own(i) is .Some(_) { k.dim } else { k.faint })
+}
+
+/// The id of a colour's cell, to know where the picker goes.
+priv fn cell_id(i: u64) -> ui.Id { ui.Id.root().child("root").child("panel").child("at").child("body").child("at").child("look").child("colours").child("colour").index(i).child("at") }
+
+// ---------------------------------------------------------------------------
+// The colour picker
+// ---------------------------------------------------------------------------
+
+priv const PICK_W: f32 = 264.0
+priv const PICK_FIELD: f32 = 110.0
+
+/// How high the picker is; with a way back when the colour is the user's own.
+priv fn picker_height(own: bool) -> f32 { 14.0 + 22.0 + PICK_FIELD + 12.0 + 14.0 + 12.0 + 30.0 + (if own { 40.0 } else { 0.0 }) + 14.0 }
+
+pub fn HomeView.picker(h: HomeView) -> ui.Rect {
+    let own = h.picking is .Some(i) && h.s.colours.own(i) is .Some(_)
+    let z = h.z
+    let w = (PICK_W + 28.0) * z
+    let t = picker_height(own) * z
+    // Of one piece with its cell: under it, or above where there is no room.
+    let y = if below(h.cell) + 6.0 * z + t > h.h - 8.0 * z { std.f32.max(h.cell.y - 6.0 * z - t, TITLE_H) } else { below(h.cell) + 6.0 * z }
+    box(std.f32.round(std.f32.clamp(h.cell.x - 4.0 * z, h.panel.x + 8.0 * z, h.w - (PANEL_GAP + 8.0) * z - w)), std.f32.round(y), w, t)
+}
+
+priv fn draw_picker(h: HomeView, mut v: ui.View<HomeMsg>, i: u64) {
+    let k = h.k
+    let c = h.hsv
+    let now = colour_now(k, h.s.colours, i)
+    let own = h.s.colours.own(i) is .Some(_)
+    let z = h.z
+    let wide = PICK_W * z
+    let field_h = PICK_FIELD * z
+    let style = v.style(ui.Style { overlay: true, ..panel_style(Look { raised: k.surface, ..k }, 10.0, z) })
+    put(mut v, "picker", h.picker(), style) { mut v =>
+        words(mut v, box(14.0 * z, 10.0 * z, wide, 18.0 * z), COLOUR_NOTES[i], sans(12.5 * z), k.dim)
+        let field = v.style(ui.Style { radius: k.round(6.0 * z), clip_children: true })
+        put(mut v, "shade", box(14.0 * z, 36.0 * z, wide, field_h), field) { mut v =>
+            image_at(mut v, "i", box(0.0, 0.0, wide, field_h), slot_id(SHADE_SLOT), ui.StyleId.none())
+        }
+        put(mut v, "hue", box(14.0 * z, 48.0 * z + field_h, wide, 14.0 * z), field) { mut v => image_at(mut v, "i", box(0.0, 0.0, wide, 14.0 * z), slot_id(HUE_SLOT), ui.StyleId.none()) }
+        v.stack("knobs", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            knob(mut v, z, 14.0 * z + c.s * wide, 36.0 * z + (1.0 - c.v) * field_h, now)
+            knob(mut v, z, 14.0 * z + c.h * wide, 55.0 * z + field_h, from_hsv(Hsv { h: c.h, s: 1.0, v: 1.0 }))
+            let _ = v.paint_rect(ui.PaintRect { at: box(14.0 * z, 74.0 * z + field_h, 30.0 * z, 30.0 * z), fill: ink(now), radius: k.round(7.0 * z), border_w: 1.0, border_color: k.line_strong })
+        }
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        put(mut v, "take", box(14.0 * z, 36.0 * z, wide, field_h), ui.StyleId.none()) { mut v =>
+            v.button_box("b", "", .Fill, .Fill, clear, .Shade { s: c.s, v: c.v, done: true })
+            v.describe_label("Saturation and brightness")
+            v.on_drag(|ev: ui.DragEvent| -> Option<HomeMsg> {
+                let s = std.f32.clamp((ev.x - ev.rect.x) / ev.rect.w, 0.0, 1.0)
+                let b = 1.0 - std.f32.clamp((ev.y - ev.rect.y) / ev.rect.h, 0.0, 1.0)
+                .Some(.Shade { s, v: b, done: ev.kind is .End || ev.kind is .Cancel })
+            })
+            v.on_key(.Left, ui.Mods {}, .Shade { s: std.f32.max(c.s - 0.01, 0.0), v: c.v, done: true })
+            v.on_key(.Right, ui.Mods {}, .Shade { s: std.f32.min(c.s + 0.01, 1.0), v: c.v, done: true })
+            v.on_key(.Down, ui.Mods {}, .Shade { s: c.s, v: std.f32.max(c.v - 0.01, 0.0), done: true })
+            v.on_key(.Up, ui.Mods {}, .Shade { s: c.s, v: std.f32.min(c.v + 0.01, 1.0), done: true })
+        }
+        put(mut v, "turn", box(14.0 * z, 48.0 * z + field_h, wide, 14.0 * z), ui.StyleId.none()) { mut v =>
+            v.button_box("b", "", .Fill, .Fill, clear, .Hue { h: c.h, done: true })
+            v.describe_label("Hue")
+            v.describe_range(c.h * 360.0, 0.0, 360.0, true, true)
+            v.on_drag(|ev: ui.DragEvent| -> Option<HomeMsg> { .Some(.Hue { h: std.f32.clamp((ev.x - ev.rect.x) / ev.rect.w, 0.0, 1.0), done: ev.kind is .End || ev.kind is .Cancel }) })
+            v.on_key(.Left, ui.Mods {}, .Hue { h: std.f32.max(c.h - 0.01, 0.0), done: true })
+            v.on_key(.Right, ui.Mods {}, .Hue { h: std.f32.min(c.h + 0.01, 1.0), done: true })
+        }
+        let typed = v.style(ui.Style { bg: .Some(k.raised), radius: k.round(6.0 * z), pad: ui.Insets.xy(9.0 * z, 0.0), color: .Some(k.text), caret_ink: .Some(k.accent) })
+        put(mut v, "hex", box(54.0 * z, 74.0 * z + field_h, 84.0 * z, 30.0 * z), ui.StyleId.none()) { mut v =>
+            v.field("f", "Colour as hex", h.hex_says, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(mono(13.0 * z)), style: typed }) { move t => HomeMsg.Hex { text: move t } }
+        }
+        if own {
+            let f = Face { label: "Back to the standard one", h: 30.0, on_panel: true, z }
+            let w = button_width(mut v, f)
+            put(mut v, "usual", box(14.0 * z, 114.0 * z + field_h, w, 30.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", Look { surface: k.raised, ..k }, f, .UsualColour) }
+        }
+    }
+}
+
+priv fn knob(mut v: ui.View<HomeMsg>, z: f32, x: f32, y: f32, c: Rgb) {
+    let r = 7.0 * z
+    let _ = v.paint_rect(ui.PaintRect { at: box(x - r - 1.0, y - r - 1.0, r * 2.0 + 2.0, r * 2.0 + 2.0), fill: black_a(150), radius: r + 1.0 })
+    let _ = v.paint_rect(ui.PaintRect { at: box(x - r, y - r, r * 2.0, r * 2.0), fill: ink(c), radius: r, border_w: 2.0 * z, border_color: ink(WHITE) })
+}
+
+/// Every strength and brightness of one hue.
+priv fn shade_pic(hue: f32) -> Pic {
+    let p = Pic.blank(24, 24)
+    for y in 0u32..24u32 { for x in 0u32..24u32 { p.dab(x, y, 1, 1, from_hsv(Hsv { h: hue, s: x.to_f32() / 23.0, v: 1.0 - y.to_f32() / 23.0 })) } }
+    p
+}
+
+priv fn hue_pic() -> Pic {
+    let p = Pic.blank(73, 1)
+    for x in 0u32..73u32 { p.dab(x, 0, 1, 1, from_hsv(Hsv { h: x.to_f32() / 72.0, s: 1.0, v: 1.0 })) }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// The first run
+// ---------------------------------------------------------------------------
+
+/// What Blood Widow does (the map next to it plays it), the two things worth deciding now, and
+/// off you go.
+priv fn draw_welcome(h: HomeView, mut v: ui.View<HomeMsg>) {
+    let k = h.k
+    let z = h.z
+    let r = h.panel
+    let wide = r.w - 48.0 * z
+    words(mut v, box(24.0 * z, 30.0 * z, 350.0 * z, 34.0 * z), "Welcome to Blood Widow", strong(26.0 * z), k.text)
+    put(mut v, "text", box(24.0 * z, 76.0 * z, wide, r.h - 160.0 * z), ui.StyleId.none()) { mut v =>
+        v.col("col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            passage(mut v, "says", "Drag across anything on your screen and it is on the clipboard. Blood Widow waits in the tray until you need it.", sans(14.5 * z), k.dim)
+            v.stack("gap", ui.Box { w: .Fill, h: fixed(18.0 * z) }) { mut _ => {} }
+            if h.s.region_keys.len() > 0 { keys(mut v, "keys", k, h.s.region_keys[0].text(), 1.35 * z) }
+            v.stack("gap2", ui.Box { w: .Fill, h: fixed(16.0 * z) }) { mut _ => {} }
+            // Only where it is in the way.
+            if h.s.region_keys.contains(Hotkey { win: true, shift: true, vk: 0x53 }) { flip(mut v, "snip", k, z, "Turn off Windows’ own Win+Shift+S", "So that Blood Widow can have it. It also turns off Win+S (search), and applies fully after you next sign in. You can undo it in settings.", h.give_snip, .GiveSnip) }
+            flip(mut v, "startup", k, z, "Start with Windows", "So the shortcut always works.", h.at_start, .AtStart)
+        }
+    }
+    put(mut v, "begin", box(24.0 * z, r.h - 64.0 * z, wide, 44.0 * z), ui.StyleId.none()) { mut v => button(mut v, "b", k, Face { kind: .Primary, label: "Get started", h: 44.0, w: wide / z, size: 14.5, z }, .Begin) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: what a click reaches
+// ---------------------------------------------------------------------------
+
+/// The page with three captures on it in a window of `w` by `h`, with settings open or not.
+priv fn test_page(w: f32, h: f32, open: bool, part: Part) -> HomeView {
+    let body = box(0.0, TITLE_H, w, h - TITLE_H)
+    let z = page_scale(body.w, body.h)
+    let gap = PANEL_GAP * z
+    let wide = std.f32.min(PANEL_W * z, body.w - gap * 2.0)
+    let beside = w >= PANEL_BESIDE
+    let room = if beside && open { box(0.0, body.y, w - wide - gap, body.h) } else { body }
+    let tiles: Vec<Tile> = []
+    for i in 0u64..3u64 { tiles.push(Tile { id: i + 1, w: 1600, h: 900 }) }
+    HomeView {
+        k: Look.new(false, Colours {}, false), s: Settings { first_run_done: true }, w, h
+        screens: [area(0, 0, 3840, 2160), area(3840, 0, 2560, 1440)]
+        walls: [ui.ImageId.none(), ui.ImageId.none()], shine: [0.0, 0.0], copy: [0.0, 0.0]
+        plan: Plan.new(body, room, room, area(0, 0, 6400, 2160), TEST_SHAPES[0..3]), tiles
+        open: if open { 1.0 } else { 0.0 }, settings: open, part, z, beside, has_news: true
+        panel: box(w - wide - gap, body.y, wide, body.h - gap)
+    }
+}
+
+priv fn test_scene(page: HomeView) -> ui.Scene<HomeMsg> {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.new<HomeMsg>(page.w, page.h)
+    let _ = w.step_with(page, mut sh, ui.OutlineText {}, draw_home)
+    w
+}
+
+/// What a click at `x`, `y` asks for.
+priv fn test_click(mut w: ui.Scene<HomeMsg>, mut page: HomeView, x: f32, y: f32) -> Vec<HomeMsg> {
+    w.input_with(mut page, .Down { x, y }, draw_home, on_home)
+    w.input_with(mut page, .Up { x, y }, draw_home, on_home)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(page, mut sh, ui.OutlineText {}, draw_home)
+    std.mem.replace(mut page.asked, [])
+}
+
+/// Asked for by something on the page, not on the panel.
+priv fn test_of_page(m: HomeMsg) -> bool {
+    match m {
+        .Capture | .Paste | .Open => true
+        .CopyDisplay { .. } | .Edit { .. } | .Copy { .. } | .Pin { .. } => true
+        _ => false
+    }
+}
+
+test "settings are evenly apart in a window of any size" {
+    let list = ui.Id.root().child("root").child("panel").child("at").child("body").child("at").child("general")
+    let usual: f32 = 0.0
+    for size in [(1096.0f32, 759.0f32), (1920.0, 1032.0), (2560.0, 1392.0), (3840.0, 2112.0), (900.0, 1300.0)] {
+        let page = test_page(size.0, size.1, true, .General)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.new<HomeMsg>(page.w, page.h)
+        // Letters about as narrow as the real ones: every note takes one line.
+        let _ = w.step_with(page, mut sh, ui.OutlineText { advance: 5.0 }, draw_home)
+        let ys: Vec<f32> = []
+        for key in ["mode", "lens", "guides", "windows", "card", "stay", "size", "sound", "startup", "news"] {
+            let .Some(r) = w.rect_of(list.child(key)) else { assert false; return }
+            ys.push(r.y)
+        }
+        let apart = (ys[1] - ys[0]) / page.z
+        if usual == 0.0 { usual = apart }
+        for i in 1u64..10u64 { assert std.f32.abs((ys[i] - ys[i - 1]) / page.z - usual) < 0.5 }
+    }
+}
+
+test "all of a setting with a switch flips it, and only once" {
+    // High enough for all of them: in a lower window the last ones are reached by scrolling.
+    for z in [(1080.0f32, 1100.0f32), (2560.0, 2100.0)] {
+        let page = test_page(z.0, z.1, true, .General)
+        let w = test_scene(page)
+        let list = ui.Id.root().child("root").child("panel").child("at").child("body").child("at").child("general")
+        let k = page.z
+        let top = 8.0 * k
+        for (key, what) in [("lens", Switch.Lens), ("guides", Switch.Guides), ("windows", Switch.Windows), ("card", Switch.Card), ("sound", Switch.Sound), ("startup", Switch.Startup), ("news", Switch.News), ("ready", Switch.Ready), ("swift", Switch.Swift)] {
+            let .Some(r) = w.rect_of(list.child(key)) else { assert false; return }
+            // Its name, its note, the room before the switch, and the switch.
+            for at in [(20.0f32, 15.0f32), (20.0, 38.0), (250.0, 15.0), (328.0, 15.0)] {
+                let got = test_click(mut w, mut page, r.x + at.0 * k, r.y + top + at.1 * k)
+                assert got.len() == 1
+                assert got[0] is .Flip { what: on } && on == what
+            }
+            // The keyboard's ring goes around the switch.
+            let .Some(s) = w.rect_of(switch_in(list.child(key))) else { assert false; return }
+            assert s.w == 40.0 * k && s.h == 22.0 * k && s.x > r.x + 300.0 * k
+        }
+    }
+}
+
+test "nothing under settings takes their clicks" {
+    // In a window this narrow they lie over the page.
+    for open in [false, true] {
+        let page = test_page(800.0, 700.0, open, .General)
+        let w = test_scene(page)
+        let r = page.panel
+        let through = 0u64
+        for yi in 0u32..20u32 { for xi in 0u32..12u32 {
+            let got = test_click(mut w, mut page, r.x + r.w * (xi.to_f32() + 0.5) / 12.0, r.y + r.h * (yi.to_f32() + 0.5) / 20.0)
+            for i in 0..got.len() { if test_of_page(got[i]) { through += 1 } }
+        } }
+        assert if open { through == 0 } else { through > 10 }
+    }
+}
+
+test "nothing under the colour picker takes its clicks" {
+    let page = test_page(1080.0, 736.0, true, .Look)
+    let before = test_scene(page)
+    let .Some(cell) = before.rect_of(cell_id(0)) else { assert false; return }
+    page.cell = cell
+    page.picking = .Some(0)
+    let w = test_scene(page)
+    let r = page.picker()
+    let own = 0u64
+    for yi in 0u32..20u32 { for xi in 0u32..14u32 {
+        let got = test_click(mut w, mut page, r.x + r.w * (xi.to_f32() + 0.5) / 14.0, r.y + r.h * (yi.to_f32() + 0.5) / 20.0)
+        for i in 0..got.len() {
+            assert match got[i] { .Shade { .. } | .Hue { .. } | .Hex { .. } => true, _ => false }
+            own += 1
+        }
+    } }
+    assert own > 40
+}
+
+test "a shortcut of one key alone is told from those with keys before it" {
+    let s = Settings {}
+    assert !s.bare()
+    assert s.begins(Hotkey { win: true, shift: true }) && s.begins(Hotkey { shift: true })
+    assert !s.begins(Hotkey { ctrl: true }) && !s.begins(Hotkey { win: true })
+    s.set_keys(.Read, [Hotkey { vk: 0x2C }])
+    assert s.bare() && s.begins(Hotkey { shift: true })
+}
